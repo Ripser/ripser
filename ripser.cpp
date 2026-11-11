@@ -43,10 +43,42 @@
 
 //#define USE_ROBINHOOD_HASHMAP
 
+// Order the simplices edge-lexicographically: by their maximal edge in the edge order (by length,
+// and then by decreasing index), then by dimension, and then by decreasing index. Without this
+// option, they are ordered diam-lexicographically, as in Ripser: by diameter, then by dimension,
+// and then by decreasing index.
+//#define EDGE_LEXICOGRAPHIC
+
+// Find apparent pairs by bounded scans over the vertices instead of enumerating facets and
+// cofacets. In the edge-lexicographic order, the maximal facet of a simplex deletes its largest
+// vertex outside the maximal edge, and its minimal cofacet with the same maximal edge adds the
+// largest vertex joined to it by earlier edges only. Used in the edge-lexicographic order unless
+// ENUMERATE_APPARENT_PAIRS is defined.
+//#define SCAN_APPARENT_PAIRS
+
+// In the edge-lexicographic order, the columns of each dimension are enumerated in the order in
+// which they are reduced, so that they need no sorting: each simplex is obtained from the facet
+// that deletes its smallest vertex outside the maximal edge. Define SORT_COLUMNS to enumerate and
+// sort the columns as in the diam-lexicographic order instead.
+//#define SORT_COLUMNS
+
+// Print the work done in each dimension to stderr.
+//#define COUNT_WORK
+
+#ifdef EDGE_LEXICOGRAPHIC
+#ifndef ENUMERATE_APPARENT_PAIRS
+#define SCAN_APPARENT_PAIRS
+#endif
+#ifndef SORT_COLUMNS
+#define ENUMERATE_COLUMNS_IN_ORDER
+#endif
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -72,6 +104,36 @@ template <class Key> using hash = std::hash<Key>;
 typedef float value_t;
 typedef int64_t index_t;
 typedef uint16_t coefficient_t;
+
+#ifdef EDGE_LEXICOGRAPHIC
+// Ripser computes with the positions of the edges in the edge order in place of their lengths.
+// For these positions, the diameter of a simplex is the position of its maximal edge, and the
+// diam-lexicographic order is the edge-lexicographic order. Vertices have diameter 0.
+typedef uint32_t diameter_t;
+#else
+typedef value_t diameter_t;
+#endif
+
+#ifdef COUNT_WORK
+// work per dimension of the columns, printed to stderr
+struct work_count {
+	size_t simplices = 0, apparent = 0, cleared = 0, columns = 0, sorted = 0, emergent = 0,
+	       additions = 0, apparent_additions = 0, pushes = 0;
+};
+#define COUNT_WORK_IN(dimension, counter, amount) (work[dimension].counter += (amount))
+#else
+#define COUNT_WORK_IN(dimension, counter, amount)
+#endif
+
+template <typename T> T max_value() {
+	return std::numeric_limits<T>::has_infinity ? std::numeric_limits<T>::infinity()
+	                                            : std::numeric_limits<T>::max();
+}
+
+template <typename T> T min_value() {
+	return std::numeric_limits<T>::has_infinity ? -std::numeric_limits<T>::infinity()
+	                                            : std::numeric_limits<T>::lowest();
+}
 
 #ifdef INDICATE_PROGRESS
 static const std::chrono::milliseconds time_step(40);
@@ -169,17 +231,17 @@ void set_coefficient(entry_t& e, const coefficient_t c) {}
 
 const entry_t& get_entry(const entry_t& e) { return e; }
 
-typedef std::pair<value_t, index_t> diameter_index_t;
-value_t get_diameter(const diameter_index_t& i) { return i.first; }
+typedef std::pair<diameter_t, index_t> diameter_index_t;
+diameter_t get_diameter(const diameter_index_t& i) { return i.first; }
 index_t get_index(const diameter_index_t& i) { return i.second; }
 
-typedef std::pair<index_t, value_t> index_diameter_t;
+typedef std::pair<index_t, diameter_t> index_diameter_t;
 index_t get_index(const index_diameter_t& i) { return i.first; }
-value_t get_diameter(const index_diameter_t& i) { return i.second; }
+diameter_t get_diameter(const index_diameter_t& i) { return i.second; }
 
-struct diameter_entry_t : std::pair<value_t, entry_t> {
-	using std::pair<value_t, entry_t>::pair;
-	diameter_entry_t(value_t _diameter, index_t _index, coefficient_t _coefficient)
+struct diameter_entry_t : std::pair<diameter_t, entry_t> {
+	using std::pair<diameter_t, entry_t>::pair;
+	diameter_entry_t(diameter_t _diameter, index_t _index, coefficient_t _coefficient)
 	    : diameter_entry_t(_diameter, make_entry(_index, _coefficient)) {}
 	diameter_entry_t(const diameter_index_t& _diameter_index, coefficient_t _coefficient)
 	    : diameter_entry_t(get_diameter(_diameter_index),
@@ -196,7 +258,7 @@ const index_t get_index(const diameter_entry_t& p) { return get_index(get_entry(
 const coefficient_t get_coefficient(const diameter_entry_t& p) {
 	return get_coefficient(get_entry(p));
 }
-const value_t& get_diameter(const diameter_entry_t& p) { return p.first; }
+const diameter_t& get_diameter(const diameter_entry_t& p) { return p.first; }
 void set_coefficient(diameter_entry_t& p, const coefficient_t c) {
 	set_coefficient(get_entry(p), c);
 }
@@ -214,11 +276,11 @@ template <typename Entry> bool greater_diameter_or_smaller_index(const Entry& a,
 
 enum compressed_matrix_layout { LOWER_TRIANGULAR, UPPER_TRIANGULAR };
 
-template <compressed_matrix_layout Layout> struct compressed_distance_matrix {
-	std::vector<value_t> distances;
-	std::vector<value_t*> rows;
+template <compressed_matrix_layout Layout, typename T = value_t> struct compressed_distance_matrix {
+	std::vector<T> distances;
+	std::vector<T*> rows;
 
-	compressed_distance_matrix(std::vector<value_t>&& _distances)
+	compressed_distance_matrix(std::vector<T>&& _distances)
 	    : distances(std::move(_distances)), rows((1 + std::sqrt(1 + 8 * distances.size())) / 2) {
 		assert(distances.size() == size() * (size() - 1) / 2);
 		init_rows();
@@ -233,51 +295,47 @@ template <compressed_matrix_layout Layout> struct compressed_distance_matrix {
 			for (size_t j = 0; j < i; ++j) rows[i][j] = mat(i, j);
 	}
 
-	value_t operator()(const index_t i, const index_t j) const;
+	T operator()(const index_t i, const index_t j) const {
+		if (Layout == LOWER_TRIANGULAR)
+			return i == j ? 0 : i < j ? rows[j][i] : rows[i][j];
+		else
+			return i == j ? 0 : i > j ? rows[j][i] : rows[i][j];
+	}
+
 	size_t size() const { return rows.size(); }
-	void init_rows();
+
+	void init_rows() {
+		if (Layout == LOWER_TRIANGULAR) {
+			T* pointer = &distances[0];
+			for (size_t i = 1; i < size(); ++i) {
+				rows[i] = pointer;
+				pointer += i;
+			}
+		} else {
+			T* pointer = &distances[0] - 1;
+			for (size_t i = 0; i < size() - 1; ++i) {
+				rows[i] = pointer;
+				pointer += size() - i - 2;
+			}
+		}
+	}
 };
 
 typedef compressed_distance_matrix<LOWER_TRIANGULAR> compressed_lower_distance_matrix;
 typedef compressed_distance_matrix<UPPER_TRIANGULAR> compressed_upper_distance_matrix;
 
-template <> void compressed_lower_distance_matrix::init_rows() {
-	value_t* pointer = &distances[0];
-	for (size_t i = 1; i < size(); ++i) {
-		rows[i] = pointer;
-		pointer += i;
-	}
-}
+template <typename T = value_t> struct sparse_matrix {
+	typedef std::pair<index_t, T> neighbor_t;
 
-template <> void compressed_upper_distance_matrix::init_rows() {
-	value_t* pointer = &distances[0] - 1;
-	for (size_t i = 0; i < size() - 1; ++i) {
-		rows[i] = pointer;
-		pointer += size() - i - 2;
-	}
-}
-
-template <>
-value_t compressed_lower_distance_matrix::operator()(const index_t i, const index_t j) const {
-	return i == j ? 0 : i < j ? rows[j][i] : rows[i][j];
-}
-
-template <>
-value_t compressed_upper_distance_matrix::operator()(const index_t i, const index_t j) const {
-	return i == j ? 0 : i > j ? rows[j][i] : rows[i][j];
-}
-
-struct sparse_distance_matrix {
-	std::vector<std::vector<index_diameter_t>> neighbors;
+	std::vector<std::vector<neighbor_t>> neighbors;
 
 	index_t num_edges;
 
-	sparse_distance_matrix(std::vector<std::vector<index_diameter_t>>&& _neighbors,
-	                       index_t _num_edges)
+	sparse_matrix(std::vector<std::vector<neighbor_t>>&& _neighbors, index_t _num_edges)
 	    : neighbors(std::move(_neighbors)), num_edges(_num_edges) {}
 
 	template <typename DistanceMatrix>
-	sparse_distance_matrix(const DistanceMatrix& mat, const value_t threshold)
+	sparse_matrix(const DistanceMatrix& mat, const T threshold)
 	    : neighbors(mat.size()), num_edges(0) {
 
 		for (size_t i = 0; i < size(); ++i)
@@ -291,16 +349,21 @@ struct sparse_distance_matrix {
 				}
 	}
 
-	value_t operator()(const index_t i, const index_t j) const {
+	T operator()(const index_t i, const index_t j) const {
 		auto neighbor =
-		    std::lower_bound(neighbors[i].begin(), neighbors[i].end(), index_diameter_t{j, 0});
-		return (neighbor != neighbors[i].end() && get_index(*neighbor) == j)
-		           ? get_diameter(*neighbor)
-		           : std::numeric_limits<value_t>::infinity();
+		    std::lower_bound(neighbors[i].begin(), neighbors[i].end(), neighbor_t{j, 0});
+		return (neighbor != neighbors[i].end() && neighbor->first == j) ? neighbor->second
+		                                                               : max_value<T>();
 	}
 
 	size_t size() const { return neighbors.size(); }
 };
+
+typedef sparse_matrix<value_t> sparse_distance_matrix;
+
+// The matrices that Ripser computes with: lengths, or positions in the edge order.
+typedef compressed_distance_matrix<LOWER_TRIANGULAR, diameter_t> compressed_lower_diameter_matrix;
+typedef sparse_matrix<diameter_t> sparse_diameter_matrix;
 
 struct euclidean_distance_matrix {
 	std::vector<std::vector<value_t>> points;
@@ -394,16 +457,38 @@ index_t get_max(index_t top, const index_t bottom, const Predicate pred) {
 	return top;
 }
 
+#ifdef EDGE_LEXICOGRAPHIC
+struct edge_order {
+	// the length and the vertices (the larger first) of the edge at each position; position 0
+	// stands for the vertices
+	std::vector<value_t> lengths;
+	std::vector<std::pair<uint32_t, uint32_t>> edges;
+	// the last position of an edge whose length is at most the threshold
+	diameter_t threshold;
+};
+#endif
+
 template <typename DistanceMatrix> class ripser {
 	const DistanceMatrix dist;
 	const index_t n, dim_max;
-	const value_t threshold;
+	const diameter_t threshold;
 	const float ratio;
 	const coefficient_t modulus;
 	const binomial_coeff_table binomial_coeff;
 	const std::vector<coefficient_t> multiplicative_inverse;
+#ifdef EDGE_LEXICOGRAPHIC
+	const edge_order order;
+#endif
 	mutable std::vector<diameter_entry_t> cofacet_entries;
 	mutable std::vector<index_t> vertices;
+#ifdef COUNT_WORK
+	mutable std::vector<work_count> work;
+#endif
+#ifdef SCAN_APPARENT_PAIRS
+	mutable std::vector<index_t> simplex_vertices, facet_vertices;
+	mutable std::vector<std::vector<index_diameter_t>::const_reverse_iterator> neighbor_it,
+	    neighbor_end;
+#endif
 
 	struct entry_hash {
 		std::size_t operator()(const entry_t& e) const { return hash<index_t>()(::get_index(e)); }
@@ -418,12 +503,26 @@ template <typename DistanceMatrix> class ripser {
 	typedef hash_map<entry_t, size_t, entry_hash, equal_index> entry_hash_map;
 
 public:
+#ifdef EDGE_LEXICOGRAPHIC
+	ripser(DistanceMatrix&& _dist, index_t _dim_max, edge_order&& _order, float _ratio,
+	       coefficient_t _modulus)
+	    : dist(std::move(_dist)), n(dist.size()),
+	      dim_max(std::min(_dim_max, index_t(dist.size() - 2))), threshold(_order.threshold),
+	      ratio(_ratio), modulus(_modulus), binomial_coeff(n, dim_max + 2),
+	      multiplicative_inverse(multiplicative_inverse_vector(_modulus)),
+	      order(std::move(_order)) {}
+
+	value_t get_length(const diameter_t diameter) const { return order.lengths[diameter]; }
+#else
 	ripser(DistanceMatrix&& _dist, index_t _dim_max, value_t _threshold, float _ratio,
 	       coefficient_t _modulus)
 	    : dist(std::move(_dist)), n(dist.size()),
 	      dim_max(std::min(_dim_max, index_t(dist.size() - 2))), threshold(_threshold),
 	      ratio(_ratio), modulus(_modulus), binomial_coeff(n, dim_max + 2),
 	      multiplicative_inverse(multiplicative_inverse_vector(_modulus)) {}
+
+	value_t get_length(const diameter_t diameter) const { return diameter; }
+#endif
 
 	index_t get_max_vertex(const index_t idx, const index_t k, const index_t n) const {
 		return get_max(n, k - 1, [&](index_t w) -> bool { return (binomial_coeff(w, k) <= idx); });
@@ -446,8 +545,8 @@ public:
 		return out;
 	}
 
-	value_t compute_diameter(const index_t index, const index_t dim) const {
-		value_t diam = -std::numeric_limits<value_t>::infinity();
+	diameter_t compute_diameter(const index_t index, const index_t dim) const {
+		diameter_t diam = min_value<diameter_t>();
 
 		vertices.resize(dim + 1);
 		get_simplex_vertices(index, dim, dist.size(), vertices.rbegin());
@@ -496,7 +595,7 @@ public:
 
 			index_t face_index = idx_above - binomial_coeff(j, k + 1) + idx_below;
 
-			value_t face_diameter = parent.compute_diameter(face_index, dim - 1);
+			diameter_t face_diameter = parent.compute_diameter(face_index, dim - 1);
 
 			coefficient_t face_coefficient =
 			    (k & 1 ? -1 + modulus : 1) * get_coefficient(simplex) % modulus;
@@ -510,6 +609,116 @@ public:
 		}
 	};
 
+#ifdef SCAN_APPARENT_PAIRS
+	index_t get_simplex_index(const std::vector<index_t>& vertices) const {
+		index_t index = 0;
+		for (index_t i = 0; i < index_t(vertices.size()); ++i)
+			index += binomial_coeff(vertices[i], i + 1);
+		return index;
+	}
+
+	// The position, in the increasing list of vertices of a simplex, of the largest vertex whose
+	// removal keeps the diameter, or -1 if there is none.
+	index_t get_max_removable_position(const std::vector<index_t>& vertices,
+	                                   const diameter_t diameter) const {
+#ifdef EDGE_LEXICOGRAPHIC
+		// The removable vertices are those outside the maximal edge.
+		if (vertices.size() < 3) return -1;
+		const std::pair<uint32_t, uint32_t>& edge = order.edges[diameter];
+		index_t i = vertices.size() - 1;
+		while (vertices[i] == edge.first || vertices[i] == edge.second) --i;
+		return i;
+#else
+		// A vertex is removable if and only if some diametral edge avoids it.
+		assert(vertices.size() <= 64);
+		uint64_t common = ~uint64_t(0);
+		for (index_t i = 1; i < index_t(vertices.size()); ++i)
+			for (index_t j = 0; j < i; ++j)
+				if (dist(vertices[i], vertices[j]) == diameter)
+					common &= (uint64_t(1) << i) | (uint64_t(1) << j);
+		for (index_t i = vertices.size(); i-- > 0;)
+			if (!(common >> i & 1)) return i;
+		return -1;
+#endif
+	}
+
+	// The largest vertex above the bound and outside the simplex that extends the simplex without
+	// increasing its diameter, or -1 if there is none.
+	index_t get_max_extension(const std::vector<index_t>& vertices, const diameter_t diameter,
+	                          const index_t bound) const;
+
+	diameter_entry_t get_cofacet(const diameter_entry_t simplex, const std::vector<index_t>& vertices,
+	                             const index_t u) const {
+		index_t index = 0, k = 0;
+		for (index_t i = 0; i < index_t(vertices.size()); ++i)
+			if (vertices[i] < u) {
+				index += binomial_coeff(vertices[i], i + 1);
+				++k;
+			} else
+				index += binomial_coeff(vertices[i], i + 2);
+		index += binomial_coeff(u, k + 1);
+		return diameter_entry_t(get_diameter(simplex), index,
+		                        (k & 1 ? modulus - 1 : 1) * get_coefficient(simplex) % modulus);
+	}
+
+	// The maximal facet of a simplex deletes its largest removable vertex x. The pair is apparent
+	// if and only if no vertex above x extends the facet without increasing its diameter.
+	diameter_entry_t get_zero_apparent_facet(const diameter_entry_t simplex,
+	                                         const std::vector<index_t>& vertices) {
+		const diameter_t diameter = get_diameter(simplex);
+		const index_t x = get_max_removable_position(vertices, diameter);
+		if (x == -1) return diameter_entry_t(-1);
+		facet_vertices.assign(vertices.begin(), vertices.end());
+		facet_vertices.erase(facet_vertices.begin() + x);
+		if (get_max_extension(facet_vertices, diameter, vertices[x]) != -1)
+			return diameter_entry_t(-1);
+		return diameter_entry_t(diameter, get_simplex_index(facet_vertices),
+		                        (x & 1 ? modulus - 1 : 1) * get_coefficient(simplex) % modulus);
+	}
+
+	// The minimal cofacet of a simplex with the same diameter adds the largest vertex u that
+	// extends the simplex without increasing its diameter. The pair is apparent only if u exceeds
+	// all removable vertices of the simplex; in the edge-lexicographic order, this suffices.
+	diameter_entry_t get_zero_apparent_cofacet(const diameter_entry_t simplex,
+	                                           const std::vector<index_t>& vertices) {
+		const diameter_t diameter = get_diameter(simplex);
+		const index_t y = get_max_removable_position(vertices, diameter);
+		const index_t u = get_max_extension(vertices, diameter, y == -1 ? -1 : vertices[y]);
+		if (u == -1) return diameter_entry_t(-1);
+#ifndef EDGE_LEXICOGRAPHIC
+		// With equal lengths, a vertex above u may be removable from the cofacet as well.
+		facet_vertices.assign(vertices.begin(), vertices.end());
+		facet_vertices.insert(std::upper_bound(facet_vertices.begin(), facet_vertices.end(), u), u);
+		if (facet_vertices[get_max_removable_position(facet_vertices, diameter)] != u)
+			return diameter_entry_t(-1);
+#endif
+		return get_cofacet(simplex, vertices, u);
+	}
+
+	bool is_in_zero_apparent_pair(const diameter_entry_t simplex,
+	                              const std::vector<index_t>& vertices) {
+		return (get_index(get_zero_apparent_cofacet(simplex, vertices)) != -1) ||
+		       (get_index(get_zero_apparent_facet(simplex, vertices)) != -1);
+	}
+
+	diameter_entry_t get_zero_apparent_facet(const diameter_entry_t simplex, const index_t dim) {
+		simplex_vertices.resize(dim + 1);
+		get_simplex_vertices(get_index(simplex), dim, n, simplex_vertices.rbegin());
+		return get_zero_apparent_facet(simplex, simplex_vertices);
+	}
+
+	diameter_entry_t get_zero_apparent_cofacet(const diameter_entry_t simplex, const index_t dim) {
+		simplex_vertices.resize(dim + 1);
+		get_simplex_vertices(get_index(simplex), dim, n, simplex_vertices.rbegin());
+		return get_zero_apparent_cofacet(simplex, simplex_vertices);
+	}
+
+	bool is_in_zero_apparent_pair(const diameter_entry_t simplex, const index_t dim) {
+		simplex_vertices.resize(dim + 1);
+		get_simplex_vertices(get_index(simplex), dim, n, simplex_vertices.rbegin());
+		return is_in_zero_apparent_pair(simplex, simplex_vertices);
+	}
+#else
 	diameter_entry_t get_zero_pivot_facet(const diameter_entry_t simplex, const index_t dim) {
 		static simplex_boundary_enumerator facets(0, *this);
 		facets.set_simplex(simplex, dim);
@@ -551,6 +760,81 @@ public:
 		       (get_index(get_zero_apparent_facet(simplex, dim)) != -1);
 	}
 
+#endif
+
+#ifdef ENUMERATE_COLUMNS_IN_ORDER
+	// The vertices below the bound and outside the simplex that extend the simplex without
+	// increasing its diameter, in increasing order.
+	void get_extensions_below(const std::vector<index_t>& vertices, const diameter_t diameter,
+	                          const index_t bound, std::vector<index_t>& extensions) const;
+
+	// Given the simplices of dimension dim - 1 in reverse filtration order, list those of dimension
+	// dim in reverse filtration order. Every simplex of dimension dim is obtained exactly once, from
+	// the facet that deletes its smallest vertex outside the maximal edge, by adding a vertex u below
+	// the other vertices outside the maximal edge with all edges to the facet earlier than its
+	// maximal edge. Listing these cofacets of each facet in increasing order of u lists each step
+	// in reverse filtration order, and the steps are listed in reverse filtration order as well.
+	void assemble_columns_to_reduce(std::vector<diameter_index_t>& simplices,
+	                                std::vector<diameter_index_t>& columns_to_reduce,
+	                                entry_hash_map& pivot_column_index, index_t dim) {
+
+#ifdef INDICATE_PROGRESS
+		std::cerr << clear_line << "assembling columns" << std::flush;
+		std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now() + time_step;
+#endif
+
+		columns_to_reduce.clear();
+		std::vector<diameter_index_t> next_simplices;
+		std::vector<index_t> facet(dim), cofacet(dim + 1), extensions;
+
+		for (const diameter_index_t& simplex : simplices) {
+#ifdef INDICATE_PROGRESS
+			if (std::chrono::steady_clock::now() > next) {
+				std::cerr << clear_line << "assembling " << next_simplices.size()
+				          << " columns (processing " << std::distance(&simplices[0], &simplex)
+				          << "/" << simplices.size() << " simplices)" << std::flush;
+				next = std::chrono::steady_clock::now() + time_step;
+			}
+#endif
+			const diameter_t diameter = get_diameter(simplex);
+			const std::pair<uint32_t, uint32_t>& edge = order.edges[diameter];
+			get_simplex_vertices(get_index(simplex), dim - 1, n, facet.rbegin());
+			index_t bound = n;
+			for (index_t v : facet)
+				if (v != edge.first && v != edge.second) {
+					bound = v;
+					break;
+				}
+			get_extensions_below(facet, diameter, bound, extensions);
+			for (index_t u : extensions) {
+				index_t i = 0, index = 0;
+				for (; i < dim && facet[i] < u; ++i) cofacet[i] = facet[i];
+				cofacet[i] = u;
+				for (; i < dim; ++i) cofacet[i + 1] = facet[i];
+				for (index_t l = 0; l <= dim; ++l) index += binomial_coeff(cofacet[l], l + 1);
+				diameter_entry_t entry(diameter, index, 1);
+				if (dim < dim_max) next_simplices.push_back({diameter, index});
+				COUNT_WORK_IN(dim, simplices, 1);
+#ifdef SCAN_APPARENT_PAIRS
+				if (is_in_zero_apparent_pair(entry, cofacet))
+#else
+				if (is_in_zero_apparent_pair(entry, dim))
+#endif
+					COUNT_WORK_IN(dim, apparent, 1);
+				else if (pivot_column_index.find(get_entry(entry)) != pivot_column_index.end())
+					COUNT_WORK_IN(dim, cleared, 1);
+				else
+					columns_to_reduce.push_back({diameter, index});
+			}
+		}
+
+		if (dim < dim_max) simplices.swap(next_simplices);
+
+#ifdef INDICATE_PROGRESS
+		std::cerr << clear_line << std::flush;
+#endif
+	}
+#else
 	void assemble_columns_to_reduce(std::vector<diameter_index_t>& simplices,
 	                                std::vector<diameter_index_t>& columns_to_reduce,
 	                                entry_hash_map& pivot_column_index, index_t dim) {
@@ -580,8 +864,12 @@ public:
 				auto cofacet = cofacets.next();
 				if (get_diameter(cofacet) <= threshold) {
 					if (dim < dim_max) next_simplices.push_back({get_diameter(cofacet), get_index(cofacet)});
-					if (!is_in_zero_apparent_pair(cofacet, dim) &&
-					    (pivot_column_index.find(get_entry(cofacet)) == pivot_column_index.end()))
+					COUNT_WORK_IN(dim, simplices, 1);
+					if (is_in_zero_apparent_pair(cofacet, dim))
+						COUNT_WORK_IN(dim, apparent, 1);
+					else if (pivot_column_index.find(get_entry(cofacet)) != pivot_column_index.end())
+						COUNT_WORK_IN(dim, cleared, 1);
+					else
 						columns_to_reduce.push_back({get_diameter(cofacet), get_index(cofacet)});
 				}
 			}
@@ -596,10 +884,13 @@ public:
 
 		std::sort(columns_to_reduce.begin(), columns_to_reduce.end(),
 		          greater_diameter_or_smaller_index<diameter_index_t>);
+		COUNT_WORK_IN(dim, sorted, columns_to_reduce.size());
 #ifdef INDICATE_PROGRESS
 		std::cerr << clear_line << std::flush;
 #endif
 	}
+
+#endif
 
 	void compute_dim_0_pairs(std::vector<diameter_index_t>& edges,
 	                         std::vector<diameter_index_t>& columns_to_reduce) {
@@ -610,8 +901,12 @@ public:
 		union_find dset(n);
 
 		edges = get_edges();
+#ifndef EDGE_LEXICOGRAPHIC
 		std::sort(edges.rbegin(), edges.rend(),
 		          greater_diameter_or_smaller_index<diameter_index_t>);
+		COUNT_WORK_IN(1, sorted, edges.size());
+#endif
+		COUNT_WORK_IN(1, simplices, edges.size());
 		std::vector<index_t> vertices_of_edge(2);
 		for (auto e : edges) {
 			get_simplex_vertices(get_index(e), 1, n, vertices_of_edge.rbegin());
@@ -619,14 +914,21 @@ public:
 
 			if (u != v) {
 #ifdef PRINT_PERSISTENCE_PAIRS
-				if (get_diameter(e) != 0)
-					std::cout << " [0," << get_diameter(e) << ")" << std::endl;
+				if (get_length(get_diameter(e)) != 0)
+					std::cout << " [0," << get_length(get_diameter(e)) << ")" << std::endl;
 #endif
 				dset.link(u, v);
-			} else if ((dim_max > 0) && (get_index(get_zero_apparent_cofacet(e, 1)) == -1))
-				columns_to_reduce.push_back(e);
+			} else if (dim_max > 0) {
+				if (get_index(get_zero_apparent_cofacet(e, 1)) == -1)
+					columns_to_reduce.push_back(e);
+				else
+					COUNT_WORK_IN(1, apparent, 1);
+			}
 		}
 		if (dim_max > 0) std::reverse(columns_to_reduce.begin(), columns_to_reduce.end());
+#ifdef ENUMERATE_COLUMNS_IN_ORDER
+		std::reverse(edges.begin(), edges.end());
+#endif
 
 #ifdef PRINT_PERSISTENCE_PAIRS
 		for (index_t i = 0; i < n; ++i)
@@ -679,13 +981,16 @@ public:
 				cofacet_entries.push_back(cofacet);
 				if (check_for_emergent_pair && (get_diameter(simplex) == get_diameter(cofacet))) {
 					if ((pivot_column_index.find(get_entry(cofacet)) == pivot_column_index.end()) &&
-					    (get_index(get_zero_apparent_facet(cofacet, dim + 1)) == -1))
+					    (get_index(get_zero_apparent_facet(cofacet, dim + 1)) == -1)) {
+						COUNT_WORK_IN(dim, emergent, 1);
 						return cofacet;
+					}
 					check_for_emergent_pair = false;
 				}
 			}
 		}
 		for (auto cofacet : cofacet_entries) working_coboundary.push(cofacet);
+		COUNT_WORK_IN(dim, pushes, cofacet_entries.size());
 		return get_pivot(working_coboundary);
 	}
 
@@ -697,7 +1002,10 @@ public:
 		cofacets.set_simplex(simplex, dim);
 		while (cofacets.has_next()) {
 			diameter_entry_t cofacet = cofacets.next();
-			if (get_diameter(cofacet) <= threshold) working_coboundary.push(cofacet);
+			if (get_diameter(cofacet) <= threshold) {
+				working_coboundary.push(cofacet);
+				COUNT_WORK_IN(dim, pushes, 1);
+			}
 		}
 	}
 
@@ -728,11 +1036,12 @@ public:
 #ifdef INDICATE_PROGRESS
 		std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now() + time_step;
 #endif
+		COUNT_WORK_IN(dim, columns, columns_to_reduce.size());
 		for (size_t index_column_to_reduce = 0; index_column_to_reduce < columns_to_reduce.size();
 		     ++index_column_to_reduce) {
 
 			diameter_entry_t column_to_reduce(columns_to_reduce[index_column_to_reduce], 1);
-			value_t diameter = get_diameter(column_to_reduce);
+			value_t diameter = get_length(get_diameter(column_to_reduce));
 
 			reduction_matrix.append_column();
 
@@ -764,17 +1073,19 @@ public:
 
 						add_coboundary(reduction_matrix, columns_to_reduce, index_column_to_add,
 						               factor, dim, working_reduction_column, working_coboundary);
+						COUNT_WORK_IN(dim, additions, 1);
 
 						pivot = get_pivot(working_coboundary);
 					} else if (get_index(e = get_zero_apparent_facet(pivot, dim + 1)) != -1) {
 						set_coefficient(e, modulus - get_coefficient(e));
 
 						add_simplex_coboundary(e, dim, working_reduction_column, working_coboundary);
+						COUNT_WORK_IN(dim, apparent_additions, 1);
 
 						pivot = get_pivot(working_coboundary);
 					} else {
 #ifdef PRINT_PERSISTENCE_PAIRS
-						value_t death = get_diameter(pivot);
+						value_t death = get_length(get_diameter(pivot));
 						if (death > diameter * ratio) {
 #ifdef INDICATE_PROGRESS
 							std::cerr << clear_line << std::flush;
@@ -808,10 +1119,24 @@ public:
 #endif
 	}
 
+#ifdef EDGE_LEXICOGRAPHIC
+	// the edges in the edge order
+	std::vector<diameter_index_t> get_edges() {
+		std::vector<diameter_index_t> edges;
+		edges.reserve(order.edges.size() - 1);
+		for (diameter_t p = 1; p < order.edges.size(); ++p)
+			edges.push_back({p, get_edge_index(order.edges[p].first, order.edges[p].second)});
+		return edges;
+	}
+#else
 	std::vector<diameter_index_t> get_edges();
+#endif
 
 	void compute_barcodes() {
 		std::vector<diameter_index_t> simplices, columns_to_reduce;
+#ifdef COUNT_WORK
+		work.assign(dim_max + 2, work_count());
+#endif
 
 		compute_dim_0_pairs(simplices, columns_to_reduce);
 
@@ -825,15 +1150,25 @@ public:
 				assemble_columns_to_reduce(simplices, columns_to_reduce, pivot_column_index,
 				                           dim + 1);
 		}
+#ifdef COUNT_WORK
+		for (index_t dim = 1; dim <= dim_max; ++dim)
+			std::cerr << "work in dim " << dim << ": simplices " << work[dim].simplices
+			          << " apparent " << work[dim].apparent << " cleared " << work[dim].cleared
+			          << " columns " << work[dim].columns << " sorted " << work[dim].sorted
+			          << " emergent " << work[dim].emergent << " additions "
+			          << work[dim].additions << " apparent_additions "
+			          << work[dim].apparent_additions << " pushes " << work[dim].pushes
+			          << std::endl;
+#endif
 	}
 };
 
-template <> class ripser<compressed_lower_distance_matrix>::simplex_coboundary_enumerator {
+template <> class ripser<compressed_lower_diameter_matrix>::simplex_coboundary_enumerator {
 	index_t idx_below, idx_above, j, k;
 	std::vector<index_t> vertices;
 	diameter_entry_t simplex;
 	const coefficient_t modulus;
-	const compressed_lower_distance_matrix& dist;
+	const compressed_lower_diameter_matrix& dist;
 	const binomial_coeff_table& binomial_coeff;
 	const ripser& parent;
 
@@ -871,7 +1206,7 @@ public:
 			--k;
 			assert(k != -1);
 		}
-		value_t cofacet_diameter = get_diameter(simplex);
+		diameter_t cofacet_diameter = get_diameter(simplex);
 		for (index_t i : vertices) cofacet_diameter = std::max(cofacet_diameter, dist(j, i));
 		index_t cofacet_index = idx_above + binomial_coeff(j--, k + 1) + idx_below;
 		coefficient_t cofacet_coefficient =
@@ -880,12 +1215,12 @@ public:
 	}
 };
 
-template <> class ripser<sparse_distance_matrix>::simplex_coboundary_enumerator {
+template <> class ripser<sparse_diameter_matrix>::simplex_coboundary_enumerator {
 	index_t idx_below, idx_above, k;
 	std::vector<index_t> vertices;
 	diameter_entry_t simplex;
 	const coefficient_t modulus;
-	const sparse_distance_matrix& dist;
+	const sparse_diameter_matrix& dist;
 	const binomial_coeff_table& binomial_coeff;
 	std::vector<std::vector<index_diameter_t>::const_reverse_iterator> neighbor_it;
 	std::vector<std::vector<index_diameter_t>::const_reverse_iterator> neighbor_end;
@@ -947,7 +1282,7 @@ public:
 
 	diameter_entry_t next() {
 		++neighbor_it[0];
-		value_t cofacet_diameter = std::max(get_diameter(simplex), get_diameter(neighbor));
+		diameter_t cofacet_diameter = std::max(get_diameter(simplex), get_diameter(neighbor));
 		index_t cofacet_index = idx_above + binomial_coeff(get_index(neighbor), k + 1) + idx_below;
 		coefficient_t cofacet_coefficient =
 		    (k & 1 ? modulus - 1 : 1) * get_coefficient(simplex) % modulus;
@@ -955,18 +1290,107 @@ public:
 	}
 };
 
-template <> std::vector<diameter_index_t> ripser<compressed_lower_distance_matrix>::get_edges() {
+#ifdef SCAN_APPARENT_PAIRS
+template <>
+index_t ripser<compressed_lower_diameter_matrix>::get_max_extension(
+    const std::vector<index_t>& vertices, const diameter_t diameter, const index_t bound) const {
+	index_t k = vertices.size();
+	for (index_t u = n - 1; u > bound; --u) {
+		while (k > 0 && vertices[k - 1] > u) --k;
+		if (k > 0 && vertices[k - 1] == u) continue;
+		for (index_t v : vertices)
+			if (dist(u, v) > diameter) goto continue_outer;
+		return u;
+	continue_outer:;
+	}
+	return -1;
+}
+
+template <>
+index_t ripser<sparse_diameter_matrix>::get_max_extension(const std::vector<index_t>& vertices,
+                                                          const diameter_t diameter,
+                                                          const index_t bound) const {
+	const index_t k = vertices.size();
+	neighbor_it.resize(k);
+	neighbor_end.resize(k);
+	for (index_t i = 0; i < k; ++i) {
+		neighbor_it[i] = dist.neighbors[vertices[i]].rbegin();
+		neighbor_end[i] = dist.neighbors[vertices[i]].rend();
+	}
+	for (auto &it0 = neighbor_it[0], &end0 = neighbor_end[0]; it0 != end0; ++it0) {
+		const index_t u = get_index(*it0);
+		if (u <= bound) return -1;
+		if (get_diameter(*it0) > diameter) continue;
+		for (index_t i = 1; i < k; ++i) {
+			auto &it = neighbor_it[i], &end = neighbor_end[i];
+			while (get_index(*it) > u)
+				if (++it == end) return -1;
+			if (get_index(*it) != u || get_diameter(*it) > diameter) goto continue_outer;
+		}
+		return u;
+	continue_outer:;
+	}
+	return -1;
+}
+#endif
+
+#ifdef ENUMERATE_COLUMNS_IN_ORDER
+template <>
+void ripser<compressed_lower_diameter_matrix>::get_extensions_below(
+    const std::vector<index_t>& vertices, const diameter_t diameter, const index_t bound,
+    std::vector<index_t>& extensions) const {
+	extensions.clear();
+	const index_t k = vertices.size();
+	for (index_t u = 0, i = 0; u < bound; ++u) {
+		while (i < k && vertices[i] < u) ++i;
+		if (i < k && vertices[i] == u) continue;
+		for (index_t v : vertices)
+			if (dist(u, v) > diameter) goto continue_outer;
+		extensions.push_back(u);
+	continue_outer:;
+	}
+}
+
+template <>
+void ripser<sparse_diameter_matrix>::get_extensions_below(const std::vector<index_t>& vertices,
+                                                          const diameter_t diameter,
+                                                          const index_t bound,
+                                                          std::vector<index_t>& extensions) const {
+	extensions.clear();
+	const index_t k = vertices.size();
+	std::vector<std::vector<index_diameter_t>::const_iterator> it(k), end(k);
+	for (index_t i = 0; i < k; ++i) {
+		it[i] = dist.neighbors[vertices[i]].begin();
+		end[i] = dist.neighbors[vertices[i]].end();
+	}
+	for (; it[0] != end[0]; ++it[0]) {
+		const index_t u = get_index(*it[0]);
+		if (u >= bound) return;
+		if (get_diameter(*it[0]) > diameter) continue;
+		for (index_t i = 1; i < k; ++i) {
+			while (get_index(*it[i]) < u)
+				if (++it[i] == end[i]) return;
+			if (get_index(*it[i]) != u || get_diameter(*it[i]) > diameter) goto continue_outer;
+		}
+		extensions.push_back(u);
+	continue_outer:;
+	}
+}
+#endif
+
+#ifndef EDGE_LEXICOGRAPHIC
+template <> std::vector<diameter_index_t> ripser<compressed_lower_diameter_matrix>::get_edges() {
 	std::vector<diameter_index_t> edges;
 	std::vector<index_t> vertices(2);
 	for (index_t index = binomial_coeff(n, 2); index-- > 0;) {
 		get_simplex_vertices(index, 1, dist.size(), vertices.rbegin());
-		value_t length = dist(vertices[0], vertices[1]);
+		diameter_t length = dist(vertices[0], vertices[1]);
 		if (length <= threshold) edges.push_back({length, index});
 	}
 	return edges;
 }
 
-template <> std::vector<diameter_index_t> ripser<sparse_distance_matrix>::get_edges() {
+template <> std::vector<diameter_index_t> ripser<sparse_diameter_matrix>::get_edges() {
 	std::vector<diameter_index_t> edges;
 	for (index_t i = 0; i < n; ++i)
 		for (auto n : dist.neighbors[i]) {
@@ -975,6 +1399,7 @@ template <> std::vector<diameter_index_t> ripser<sparse_distance_matrix>::get_ed
 		}
 	return edges;
 }
+#endif
 
 enum file_format {
 	LOWER_DISTANCE_MATRIX,
@@ -1022,7 +1447,7 @@ euclidean_distance_matrix read_point_cloud(std::istream& input_stream) {
 }
 
 sparse_distance_matrix read_sparse_distance_matrix(std::istream& input_stream) {
-	std::vector<std::vector<index_diameter_t>> neighbors;
+	std::vector<std::vector<sparse_distance_matrix::neighbor_t>> neighbors;
 	index_t num_edges = 0;
 
 	std::string line;
@@ -1136,6 +1561,84 @@ compressed_lower_distance_matrix read_file(std::istream& input_stream, const fil
 	}
 }
 
+#ifdef EDGE_LEXICOGRAPHIC
+struct edge_record {
+	value_t length;
+	uint32_t i, j; // i > j
+};
+
+// The edge order: by length, and then by decreasing index, that is, lexicographically by
+// decreasing larger vertex and decreasing smaller vertex.
+bool precedes(const edge_record& e, const edge_record& f) {
+	return (e.length < f.length) ||
+	       ((e.length == f.length) && ((e.i > f.i) || ((e.i == f.i) && (e.j > f.j))));
+}
+
+edge_order get_edge_order(std::vector<edge_record>& edges, const value_t threshold) {
+	if (edges.size() >= std::numeric_limits<diameter_t>::max())
+		throw std::overflow_error("too many edges for positions of type diameter_t");
+	std::sort(edges.begin(), edges.end(), precedes);
+	edge_order order;
+	order.lengths.reserve(edges.size() + 1);
+	order.edges.reserve(edges.size() + 1);
+	order.lengths.push_back(0);
+	order.edges.push_back({0, 0});
+	order.threshold = 0;
+	for (const edge_record& e : edges) {
+		if (e.length <= threshold) order.threshold = order.lengths.size();
+		order.lengths.push_back(e.length);
+		order.edges.push_back({e.i, e.j});
+	}
+	return order;
+}
+
+compressed_lower_diameter_matrix get_positions(const compressed_lower_distance_matrix& dist,
+                                               const value_t threshold, edge_order& order) {
+	std::vector<edge_record> edges;
+	for (uint32_t i = 1; i < dist.size(); ++i)
+		for (uint32_t j = 0; j < i; ++j)
+			if (dist(i, j) <= threshold) edges.push_back({dist(i, j), i, j});
+	order = get_edge_order(edges, threshold);
+	std::vector<diameter_t> positions(dist.size() * (dist.size() - 1) / 2,
+	                                  max_value<diameter_t>());
+	for (diameter_t p = 1; p < order.edges.size(); ++p) {
+		const size_t i = order.edges[p].first, j = order.edges[p].second;
+		positions[i * (i - 1) / 2 + j] = p;
+	}
+	return compressed_lower_diameter_matrix(std::move(positions));
+}
+
+sparse_diameter_matrix get_positions(const sparse_distance_matrix& dist, const value_t threshold,
+                                     edge_order& order) {
+	std::vector<edge_record> edges;
+	for (uint32_t i = 0; i < dist.size(); ++i)
+		for (const auto& neighbor : dist.neighbors[i])
+			if (neighbor.first < i) edges.push_back({neighbor.second, i, uint32_t(neighbor.first)});
+	order = get_edge_order(edges, threshold);
+	std::vector<std::vector<sparse_diameter_matrix::neighbor_t>> neighbors(dist.size());
+	for (diameter_t p = 1; p < order.edges.size(); ++p) {
+		neighbors[order.edges[p].first].push_back({order.edges[p].second, p});
+		neighbors[order.edges[p].second].push_back({order.edges[p].first, p});
+	}
+	for (auto& list : neighbors) std::sort(list.begin(), list.end());
+	return sparse_diameter_matrix(std::move(neighbors), dist.num_edges);
+}
+#endif
+
+template <typename DistanceMatrix>
+void run_ripser(DistanceMatrix dist, const index_t dim_max, const value_t threshold,
+                const float ratio, const coefficient_t modulus) {
+#ifdef EDGE_LEXICOGRAPHIC
+	edge_order order;
+	auto positions = get_positions(dist, threshold, order);
+	{ DistanceMatrix released(std::move(dist)); }
+	ripser<decltype(positions)>(std::move(positions), dim_max, std::move(order), ratio, modulus)
+	    .compute_barcodes();
+#else
+	ripser<DistanceMatrix>(std::move(dist), dim_max, threshold, ratio, modulus).compute_barcodes();
+#endif
+}
+
 void print_usage_and_exit(int exit_code) {
 	std::cerr
 	    << "Usage: "
@@ -1241,12 +1744,10 @@ int main(int argc, char** argv) {
 		          << dist.num_edges << "/" << (dist.size() * (dist.size() - 1)) / 2 << " entries"
 		          << std::endl;
 
-		ripser<sparse_distance_matrix>(std::move(dist), dim_max, threshold, ratio, modulus)
-		    .compute_barcodes();
+		run_ripser(std::move(dist), dim_max, threshold, ratio, modulus);
 	} else if (format == POINT_CLOUD && threshold < std::numeric_limits<value_t>::max()) {
 		sparse_distance_matrix dist(read_point_cloud(filename ? file_stream : std::cin), threshold);
-		ripser<sparse_distance_matrix>(std::move(dist), dim_max, threshold, ratio, modulus)
-				.compute_barcodes();
+		run_ripser(std::move(dist), dim_max, threshold, ratio, modulus);
 	} else {
 		compressed_lower_distance_matrix dist =
 		    read_file(filename ? file_stream : std::cin, format);
@@ -1276,17 +1777,14 @@ int main(int argc, char** argv) {
 			std::cout << "distance matrix with " << dist.size()
 			          << " points, using threshold at enclosing radius " << enclosing_radius
 			          << std::endl;
-			ripser<compressed_lower_distance_matrix>(std::move(dist), dim_max, enclosing_radius,
-			                                         ratio, modulus)
-			    .compute_barcodes();
+			run_ripser(std::move(dist), dim_max, enclosing_radius, ratio, modulus);
 		} else {
 			std::cout << "sparse distance matrix with " << dist.size() << " points and "
 			          << num_edges << "/" << (dist.size() * (dist.size() - 1)) / 2 << " entries"
 			          << std::endl;
 
-			ripser<sparse_distance_matrix>(sparse_distance_matrix(std::move(dist), threshold),
-			                               dim_max, threshold, ratio, modulus)
-			    .compute_barcodes();
+			run_ripser(sparse_distance_matrix(std::move(dist), threshold), dim_max, threshold, ratio,
+			           modulus);
 		}
 		exit(0);
 	}
