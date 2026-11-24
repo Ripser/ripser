@@ -65,6 +65,24 @@
 // Print the work done in each dimension to stderr.
 //#define COUNT_WORK
 
+// In the edge-lexicographic order, generate the coboundary of each simplex lazily, in filtration
+// order, instead of enumerating all cofacets and pushing them into the working column: first the
+// cofacets with the same maximal edge, which add the vertices of the lune of the simplex in
+// decreasing order, and then the other cofacets, whose maximal edges join a vertex of the simplex to
+// a new vertex and are all distinct, by walking the neighbors of each vertex in the edge order. The
+// working column merges these streams in a heap of their next cofacets.
+//#define STREAM_COBOUNDARIES
+
+// With STREAM_COBOUNDARIES, omit from the coboundaries the simplices that have a child, that is, a
+// cofacet with the same maximal edge whose maximal facet is the simplex; these are the facets of
+// the apparent pairs. They are never pivots, and omitting them changes neither the pivots nor the
+// additions. Each stream then looks ahead past such simplices to its next cofacet without a child.
+//#define SKIP_SIMPLICES_WITH_CHILD
+
+// With STREAM_COBOUNDARIES, check the stream of each column against the sorted enumeration of its
+// cofacets (for testing).
+//#define CHECK_STREAMS
+
 #ifdef EDGE_LEXICOGRAPHIC
 #ifndef ENUMERATE_APPARENT_PAIRS
 #define SCAN_APPARENT_PAIRS
@@ -84,6 +102,7 @@
 #include <numeric>
 #include <queue>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 
 #ifdef USE_ROBINHOOD_HASHMAP
@@ -489,6 +508,16 @@ template <typename DistanceMatrix> class ripser {
 	mutable std::vector<std::vector<index_diameter_t>::const_reverse_iterator> neighbor_it,
 	    neighbor_end;
 #endif
+#ifdef STREAM_COBOUNDARIES
+	// the neighbors of each vertex in the edge order, as entries (position << 32 | neighbor)
+	std::vector<uint64_t> ranked_neighbors;
+	std::vector<size_t> ranked_offset;
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+	// per edge position, the largest vertex of the lune of the edge, -1 if it is empty, and -2 if it
+	// is not yet known
+	mutable std::vector<int32_t> lune_max;
+#endif
+#endif
 
 	struct entry_hash {
 		std::size_t operator()(const entry_t& e) const { return hash<index_t>()(::get_index(e)); }
@@ -510,7 +539,11 @@ public:
 	      dim_max(std::min(_dim_max, index_t(dist.size() - 2))), threshold(_order.threshold),
 	      ratio(_ratio), modulus(_modulus), binomial_coeff(n, dim_max + 2),
 	      multiplicative_inverse(multiplicative_inverse_vector(_modulus)),
-	      order(std::move(_order)) {}
+	      order(std::move(_order)) {
+#ifdef STREAM_COBOUNDARIES
+		init_ranked_neighbors();
+#endif
+	}
 
 	value_t get_length(const diameter_t diameter) const { return order.lengths[diameter]; }
 #else
@@ -936,6 +969,325 @@ public:
 #endif
 	}
 
+#ifdef STREAM_COBOUNDARIES
+	void init_ranked_neighbors() {
+		ranked_offset.assign(n + 1, 0);
+		for (diameter_t p = 1; p <= order.threshold; ++p) {
+			++ranked_offset[order.edges[p].first + 1];
+			++ranked_offset[order.edges[p].second + 1];
+		}
+		for (index_t v = 0; v < n; ++v) ranked_offset[v + 1] += ranked_offset[v];
+		ranked_neighbors.resize(ranked_offset[n]);
+		std::vector<size_t> next(ranked_offset.begin(), ranked_offset.end() - 1);
+		for (diameter_t p = 1; p <= order.threshold; ++p) {
+			const uint64_t u = order.edges[p].first, v = order.edges[p].second;
+			ranked_neighbors[next[u]++] = uint64_t(p) << 32 | v;
+			ranked_neighbors[next[v]++] = uint64_t(p) << 32 | u;
+		}
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+		lune_max.assign(order.threshold + 1, -2);
+		// With at most 2^14 vertices, compute the largest vertices of all lunes in advance, adding
+		// the edges in order to bitsets of the neighbors and intersecting those of both vertices.
+		if (n <= (1 << 14)) {
+			const size_t words = (n + 63) / 64;
+			std::vector<uint64_t> adjacent(n * words, 0);
+			for (diameter_t p = 1; p <= order.threshold; ++p) {
+				const index_t a = order.edges[p].first, b = order.edges[p].second;
+				const uint64_t *row_a = &adjacent[a * words], *row_b = &adjacent[b * words];
+				index_t result = -1;
+				for (size_t w = words; w-- > 0;)
+					if (uint64_t common = row_a[w] & row_b[w]) {
+						result = 64 * w + 63 - __builtin_clzll(common);
+						break;
+					}
+				lune_max[p] = result;
+				adjacent[a * words + b / 64] |= uint64_t(1) << (b % 64);
+				adjacent[b * words + a / 64] |= uint64_t(1) << (a % 64);
+			}
+		}
+#endif
+	}
+
+	// the first entry in the ranked neighbors of v whose position exceeds p
+	size_t ranked_bound(const index_t v, const diameter_t p) const {
+		return std::lower_bound(ranked_neighbors.begin() + ranked_offset[v],
+		                        ranked_neighbors.begin() + ranked_offset[v + 1],
+		                        uint64_t(p + 1) << 32) -
+		       ranked_neighbors.begin();
+	}
+
+	diameter_entry_t make_cofacet(const diameter_entry_t simplex, const index_t* vertices,
+	                              const index_t k, const index_t u, const diameter_t diameter) const {
+		index_t index = 0, below = 0;
+		for (index_t i = 0; i < k; ++i)
+			if (vertices[i] < u) {
+				index += binomial_coeff(vertices[i], i + 1);
+				++below;
+			} else
+				index += binomial_coeff(vertices[i], i + 2);
+		index += binomial_coeff(u, below + 1);
+		return diameter_entry_t(diameter, index,
+		                        (below & 1 ? modulus - 1 : 1) * get_coefficient(simplex) % modulus);
+	}
+
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+	// the largest vertex of the lune of the edge at position p, or -1 if the lune is empty
+	index_t get_lune_max(const diameter_t p) const {
+		if (lune_max[p] != -2) return lune_max[p];
+		index_t a = order.edges[p].first, b = order.edges[p].second;
+		size_t begin_a = ranked_offset[a], end_a = ranked_bound(a, p - 1);
+		size_t begin_b = ranked_offset[b], end_b = ranked_bound(b, p - 1);
+		if (end_b - begin_b < end_a - begin_a) {
+			std::swap(a, b);
+			std::swap(begin_a, begin_b);
+			std::swap(end_a, end_b);
+		}
+		// For a dense matrix, scan the vertices downwards, but not for longer than the walk of the
+		// earlier neighbors of a.
+		if (std::is_same<DistanceMatrix, compressed_lower_diameter_matrix>::value) {
+			index_t u = n - 1;
+			for (size_t steps = end_a - begin_a; steps-- > 0 && u >= 0; --u)
+				if (u != a && u != b && dist(u, a) < p && dist(u, b) < p) return lune_max[p] = u;
+			if (u < 0) return lune_max[p] = -1;
+		}
+		index_t result = -1;
+		for (size_t i = begin_a; i < end_a; ++i) {
+			const index_t u = ranked_neighbors[i] & 0xffffffff;
+			if (u > result && dist(u, b) < p) result = u;
+		}
+		return lune_max[p] = result;
+	}
+
+	// whether some vertex u with lo < u <= hi outside the k vertices is joined to all of them by
+	// edges preceding the edge at position p: a scan of the range of vertices for a dense matrix,
+	// or of the neighbors by earlier edges of the vertex with the fewest of them, whichever is
+	// shorter
+	bool has_extension_between(const index_t* vertices, const index_t k, const diameter_t p,
+	                           const index_t lo, const index_t hi) const {
+		index_t shortest = 0;
+		size_t end = 0, length = std::numeric_limits<size_t>::max();
+		for (index_t i = 0; i < k; ++i) {
+			const size_t bound = ranked_bound(vertices[i], p - 1);
+			if (bound - ranked_offset[vertices[i]] < length) {
+				length = bound - ranked_offset[vertices[i]];
+				end = bound;
+				shortest = i;
+			}
+		}
+		if (std::is_same<DistanceMatrix, compressed_lower_diameter_matrix>::value &&
+		    size_t(hi - lo) < length) {
+			for (index_t u = hi; u > lo; --u) {
+				bool joined = true;
+				for (index_t i = 0; i < k && joined; ++i)
+					joined = vertices[i] != u && dist(u, vertices[i]) < p;
+				if (joined) return true;
+			}
+			return false;
+		}
+		for (size_t j = end - length; j < end; ++j) {
+			const index_t u = ranked_neighbors[j] & 0xffffffff;
+			if (u <= lo || u > hi) continue;
+			bool joined = true;
+			for (index_t i = 0; i < k && joined; ++i)
+				joined = (i == shortest) || (vertices[i] != u && dist(u, vertices[i]) < p);
+			if (joined) return true;
+		}
+		return false;
+	}
+
+	// whether the simplex with the k vertices, the first two of which span its maximal edge at
+	// position p, has a child: whether a vertex of the lune of the simplex exceeds all its residual
+	// vertices
+	bool has_child(const index_t* vertices, const index_t k, const diameter_t p) const {
+		const index_t max_residual = *std::max_element(vertices + 2, vertices + k);
+		const index_t u = get_lune_max(p);
+		if (u <= max_residual) return false;
+		bool joined = true;
+		for (index_t i = 2; i < k && joined; ++i) joined = dist(u, vertices[i]) < p;
+		return joined || has_extension_between(vertices, k, p, max_residual, u - 1);
+	}
+
+#endif
+
+	// A working coboundary that merges lazy streams of cofacets in filtration order.
+	class coboundary_streams {
+		struct stream_t {
+			diameter_entry_t simplex;
+			index_t k;              // the number of vertices
+			size_t vertices;        // offset of the vertices, in increasing order
+			size_t lune, lune_next, lune_end; // the lune, in decreasing order
+			size_t positions;       // per vertex, the next position in its ranked neighbors
+			index_t max_residual;   // the largest vertex outside the maximal edge, or -1
+			bool outside;           // whether the cofacets outside the step have been started
+		};
+		struct head_t {
+			diameter_entry_t entry;
+			index_t stream;
+		};
+		struct head_comp {
+			bool operator()(const head_t& a, const head_t& b) const {
+				return greater_diameter_or_smaller_index(a.entry, b.entry);
+			}
+		};
+
+		const ripser& parent;
+		std::vector<stream_t> streams;
+		std::vector<index_t> vertex_arena;
+		std::vector<size_t> position_arena;
+		std::vector<index_t> cofacet_vertices;
+		std::priority_queue<head_t, std::vector<head_t>, head_comp> heap;
+
+	public:
+		size_t heads = 0;
+
+		coboundary_streams(const ripser& _parent) : parent(_parent) {}
+
+		void clear() {
+			streams.clear();
+			vertex_arena.clear();
+			position_arena.clear();
+			heap = decltype(heap)();
+		}
+
+		bool empty() const { return heap.empty(); }
+		diameter_entry_t top() const { return heap.top().entry; }
+		void push(const diameter_entry_t e) { heap.push({e, -1}); }
+		void push_head(const diameter_entry_t e, const index_t s) {
+			heap.push({e, s});
+			++heads;
+		}
+		void pop() {
+			const index_t s = heap.top().stream;
+			heap.pop();
+			diameter_entry_t e;
+			if (s != -1 && next(s, e)) push_head(e, s);
+		}
+
+		// Start the stream of the cofacets of the simplex; next yields its first cofacet.
+		index_t add_stream(const diameter_entry_t simplex, const index_t dim) {
+			const index_t k = dim + 1;
+			const diameter_t p = get_diameter(simplex);
+			stream_t st;
+			st.simplex = simplex;
+			st.k = k;
+			st.vertices = vertex_arena.size();
+			vertex_arena.resize(st.vertices + k);
+			parent.get_simplex_vertices(get_index(simplex), dim, parent.n, vertex_arena.rbegin());
+			cofacet_vertices.assign(vertex_arena.end() - k, vertex_arena.end());
+			const index_t* v = cofacet_vertices.data();
+			const index_t a = parent.order.edges[p].first, b = parent.order.edges[p].second;
+			st.max_residual = -1;
+			for (index_t i = k; i-- > 0;)
+				if (v[i] != a && v[i] != b) {
+					st.max_residual = v[i];
+					break;
+				}
+			// the positions after p, and the vertex with the fewest earlier neighbors
+			st.positions = position_arena.size();
+			index_t shortest = 0;
+			size_t shortest_length = std::numeric_limits<size_t>::max();
+			for (index_t i = 0; i < k; ++i) {
+				const size_t bound = parent.ranked_bound(v[i], p);
+				position_arena.push_back(bound);
+				if (bound - parent.ranked_offset[v[i]] < shortest_length) {
+					shortest_length = bound - parent.ranked_offset[v[i]];
+					shortest = i;
+				}
+			}
+			// the lune: the neighbors of that vertex by earlier edges joined to all others by
+			// earlier edges
+			st.lune = vertex_arena.size();
+			for (size_t j = parent.ranked_offset[v[shortest]],
+			            end = position_arena[st.positions + shortest];
+			     j < end; ++j) {
+				const uint64_t entry = parent.ranked_neighbors[j];
+				if ((entry >> 32) >= p) break;
+				const index_t u = entry & 0xffffffff;
+				bool joined = true;
+				for (index_t i = 0; i < k && joined; ++i)
+					joined = (i == shortest) || (v[i] != u && parent.dist(u, v[i]) < p);
+				if (joined) vertex_arena.push_back(u);
+			}
+			st.lune_end = vertex_arena.size();
+			std::sort(vertex_arena.begin() + st.lune, vertex_arena.end(), std::greater<index_t>());
+			st.lune_next = st.lune;
+			st.outside = false;
+			streams.push_back(st);
+			return streams.size() - 1;
+		}
+
+		// the next cofacet of the stream, if any
+		bool next(const index_t s, diameter_entry_t& result) {
+			stream_t& st = streams[s];
+			const index_t k = st.k;
+			const index_t* v = &vertex_arena[st.vertices];
+			const diameter_t p = get_diameter(st.simplex);
+			while (st.lune_next < st.lune_end) {
+				const index_t u = vertex_arena[st.lune_next++];
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+				// The cofacet adding u has a child if and only if a larger vertex of the lune
+				// above all residual vertices is joined to u by an earlier edge.
+				bool child = false;
+				for (size_t j = st.lune; j + 1 < st.lune_next && !child; ++j) {
+					const index_t w = vertex_arena[j];
+					if (w <= st.max_residual) break;
+					child = parent.dist(u, w) < p;
+				}
+				if (child) continue;
+#endif
+				result = parent.make_cofacet(st.simplex, v, k, u, p);
+				return true;
+			}
+			size_t* position = &position_arena[st.positions];
+			if (!st.outside) {
+				st.outside = true;
+				for (index_t i = 0; i < k; ++i) advance(v, k, i, position[i]);
+			}
+			while (true) {
+				index_t best = -1;
+				uint64_t best_entry = std::numeric_limits<uint64_t>::max();
+				for (index_t i = 0; i < k; ++i)
+					if (position[i] < parent.ranked_offset[v[i] + 1] &&
+					    parent.ranked_neighbors[position[i]] < best_entry) {
+						best_entry = parent.ranked_neighbors[position[i]];
+						best = i;
+					}
+				if (best == -1) return false;
+				++position[best];
+				advance(v, k, best, position[best]);
+				const diameter_t q = best_entry >> 32;
+				const index_t w = best_entry & 0xffffffff;
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+				cofacet_vertices.resize(k + 1);
+				cofacet_vertices[0] = v[best];
+				cofacet_vertices[1] = w;
+				for (index_t i = 0, j = 2; i < k; ++i)
+					if (i != best) cofacet_vertices[j++] = v[i];
+				if (parent.has_child(cofacet_vertices.data(), k + 1, q)) continue;
+#endif
+				result = parent.make_cofacet(st.simplex, v, k, w, q);
+				return true;
+			}
+		}
+
+	private:
+		// Advance the position in the ranked neighbors of the vertex v[i] to the next neighbor w
+		// joined to all other vertices by earlier edges, so that {v[i], w} is the maximal edge of
+		// the cofacet adding w.
+		void advance(const index_t* v, const index_t k, const index_t i, size_t& position) const {
+			for (const size_t end = parent.ranked_offset[v[i] + 1]; position < end; ++position) {
+				const uint64_t entry = parent.ranked_neighbors[position];
+				const diameter_t q = entry >> 32;
+				const index_t w = entry & 0xffffffff;
+				bool joined = true;
+				for (index_t j = 0; j < k && joined; ++j)
+					joined = (j == i) || parent.dist(w, v[j]) < q;
+				if (joined) return;
+			}
+		}
+	};
+#endif
+
 	template <typename Column> diameter_entry_t pop_pivot(Column& column) {
 		diameter_entry_t pivot(-1);
 #ifdef USE_COEFFICIENTS
@@ -994,6 +1346,61 @@ public:
 		return get_pivot(working_coboundary);
 	}
 
+#ifdef STREAM_COBOUNDARIES
+	diameter_entry_t init_coboundary_and_get_pivot(const diameter_entry_t simplex,
+	                                               coboundary_streams& working_coboundary,
+	                                               const index_t& dim,
+	                                               entry_hash_map& pivot_column_index) {
+#ifdef CHECK_STREAMS
+		{
+			coboundary_streams check(*this);
+			const index_t t = check.add_stream(simplex, dim);
+			std::vector<diameter_entry_t> streamed, enumerated;
+			diameter_entry_t c;
+			while (check.next(t, c)) streamed.push_back(c);
+			simplex_coboundary_enumerator cofacets(*this);
+			cofacets.set_simplex(simplex, dim);
+			while (cofacets.has_next()) {
+				c = cofacets.next();
+				if (get_diameter(c) <= threshold) enumerated.push_back(c);
+			}
+			std::sort(enumerated.begin(), enumerated.end(), [](const diameter_entry_t& x, const diameter_entry_t& y) { return greater_diameter_or_smaller_index(y, x); });
+			bool ok = streamed.size() == enumerated.size();
+			for (size_t i = 0; ok && i < streamed.size(); ++i) ok = streamed[i] == enumerated[i];
+			if (!ok) {
+				std::cerr << "stream mismatch dim " << dim << " simplex " << get_index(simplex) << " diam " << get_diameter(simplex) << "\n streamed:";
+				for (auto x : streamed) std::cerr << " (" << get_diameter(x) << "," << get_index(x) << "," << get_coefficient(x) << ")";
+				std::cerr << "\n enumerated:";
+				for (auto x : enumerated) std::cerr << " (" << get_diameter(x) << "," << get_index(x) << "," << get_coefficient(x) << ")";
+				std::cerr << std::endl;
+				exit(1);
+			}
+		}
+#endif
+		const index_t s = working_coboundary.add_stream(simplex, dim);
+		diameter_entry_t cofacet;
+		if (!working_coboundary.next(s, cofacet)) return diameter_entry_t(-1);
+		if ((get_diameter(simplex) == get_diameter(cofacet)) &&
+		    (pivot_column_index.find(get_entry(cofacet)) == pivot_column_index.end()) &&
+		    (get_index(get_zero_apparent_facet(cofacet, dim + 1)) == -1)) {
+			COUNT_WORK_IN(dim, emergent, 1);
+			return cofacet;
+		}
+		working_coboundary.push_head(cofacet, s);
+		return get_pivot(working_coboundary);
+	}
+
+	template <typename Column>
+	void add_simplex_coboundary(const diameter_entry_t simplex, const index_t& dim,
+	                            Column& working_reduction_column,
+	                            coboundary_streams& working_coboundary) {
+		working_reduction_column.push(simplex);
+		const index_t s = working_coboundary.add_stream(simplex, dim);
+		diameter_entry_t cofacet;
+		if (working_coboundary.next(s, cofacet)) working_coboundary.push_head(cofacet, s);
+	}
+#endif
+
 	template <typename Column>
 	void add_simplex_coboundary(const diameter_entry_t simplex, const index_t& dim,
 	                            Column& working_reduction_column, Column& working_coboundary) {
@@ -1009,12 +1416,12 @@ public:
 		}
 	}
 
-	template <typename Column>
+	template <typename Column, typename Coboundary>
 	void add_coboundary(compressed_sparse_matrix<diameter_entry_t>& reduction_matrix,
 	                    const std::vector<diameter_index_t>& columns_to_reduce,
 	                    const size_t index_column_to_add, const coefficient_t factor,
 	                    const size_t& dim, Column& working_reduction_column,
-	                    Column& working_coboundary) {
+	                    Coboundary& working_coboundary) {
 		diameter_entry_t column_to_add(columns_to_reduce[index_column_to_add], factor);
 		add_simplex_coboundary(column_to_add, dim, working_reduction_column, working_coboundary);
 
@@ -1037,6 +1444,9 @@ public:
 		std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now() + time_step;
 #endif
 		COUNT_WORK_IN(dim, columns, columns_to_reduce.size());
+#ifdef STREAM_COBOUNDARIES
+		coboundary_streams working_coboundary(*this);
+#endif
 		for (size_t index_column_to_reduce = 0; index_column_to_reduce < columns_to_reduce.size();
 		     ++index_column_to_reduce) {
 
@@ -1045,9 +1455,16 @@ public:
 
 			reduction_matrix.append_column();
 
+#ifdef STREAM_COBOUNDARIES
+			std::priority_queue<diameter_entry_t, std::vector<diameter_entry_t>,
+			                    greater_diameter_or_smaller_index_comp<diameter_entry_t>>
+			    working_reduction_column;
+			working_coboundary.clear();
+#else
 			std::priority_queue<diameter_entry_t, std::vector<diameter_entry_t>,
 			                    greater_diameter_or_smaller_index_comp<diameter_entry_t>>
 			    working_reduction_column, working_coboundary;
+#endif
 
 			diameter_entry_t e, pivot = init_coboundary_and_get_pivot(
 			                        column_to_reduce, working_coboundary, dim, pivot_column_index);
@@ -1114,6 +1531,9 @@ public:
 				}
 			}
 		}
+#ifdef STREAM_COBOUNDARIES
+		COUNT_WORK_IN(dim, pushes, working_coboundary.heads);
+#endif
 #ifdef INDICATE_PROGRESS
 		std::cerr << clear_line << std::flush;
 #endif
@@ -1333,6 +1753,7 @@ index_t ripser<sparse_diameter_matrix>::get_max_extension(const std::vector<inde
 	return -1;
 }
 #endif
+
 
 #ifdef ENUMERATE_COLUMNS_IN_ORDER
 template <>
