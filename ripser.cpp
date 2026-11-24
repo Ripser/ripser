@@ -143,8 +143,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <queue>
 #include <sstream>
@@ -1085,7 +1087,12 @@ public:
 		COUNT_WORK_IN(1, simplices, edges.size());
 		std::vector<index_t> vertices_of_edge(2);
 		for (auto e : edges) {
+#ifdef EDGE_LEXICOGRAPHIC
+			vertices_of_edge[0] = order.edges[get_diameter(e)].second;
+			vertices_of_edge[1] = order.edges[get_diameter(e)].first;
+#else
 			get_simplex_vertices(get_index(e), 1, n, vertices_of_edge.rbegin());
+#endif
 			index_t u = dset.find(vertices_of_edge[0]), v = dset.find(vertices_of_edge[1]);
 
 			if (u != v) {
@@ -2331,8 +2338,15 @@ compressed_lower_distance_matrix read_dipha(std::istream& input_stream) {
 }
 
 compressed_lower_distance_matrix read_binary(std::istream& input_stream) {
-	std::vector<value_t> distances;
-	while (!input_stream.eof()) distances.push_back(read<value_t>(input_stream));
+	std::vector<char> bytes((std::istreambuf_iterator<char>(input_stream)),
+	                        std::istreambuf_iterator<char>());
+	std::vector<value_t> distances(bytes.size() / sizeof(value_t));
+	std::memcpy(distances.data(), bytes.data(), distances.size() * sizeof(value_t));
+	if (is_big_endian)
+		for (value_t& d : distances) {
+			char* p = reinterpret_cast<char*>(&d);
+			std::reverse(p, p + sizeof(value_t));
+		}
 	return compressed_lower_distance_matrix(std::move(distances));
 }
 
@@ -2354,66 +2368,130 @@ compressed_lower_distance_matrix read_file(std::istream& input_stream, const fil
 }
 
 #ifdef EDGE_LEXICOGRAPHIC
-struct edge_record {
-	value_t length;
-	uint32_t i, j; // i > j
-};
-
 // The edge order: by length, and then by decreasing index, that is, lexicographically by
 // decreasing larger vertex and decreasing smaller vertex.
-bool precedes(const edge_record& e, const edge_record& f) {
-	return (e.length < f.length) ||
-	       ((e.length == f.length) && ((e.i > f.i) || ((e.i == f.i) && (e.j > f.j))));
+
+// Unsigned keys that compare as the lengths do.
+inline uint32_t length_key(const value_t length) {
+	uint32_t bits;
+	std::memcpy(&bits, &length, sizeof(bits));
+	return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-edge_order get_edge_order(std::vector<edge_record>& edges, const value_t threshold) {
-	if (edges.size() >= std::numeric_limits<diameter_t>::max())
+// Given the lengths and the vertices (the larger first) of the edges at most the threshold, in
+// increasing order of their indices, return the edge order and the position of each edge. The
+// edges are sorted by a stable radix sort on their lengths, starting from decreasing indices.
+std::vector<diameter_t> sort_edges(const std::vector<value_t>& lengths,
+                                   const std::vector<std::pair<uint32_t, uint32_t>>& vertices,
+                                   edge_order& order) {
+	const size_t m = lengths.size();
+	if (m >= std::numeric_limits<diameter_t>::max())
 		throw std::overflow_error("too many edges for positions of type diameter_t");
-	std::sort(edges.begin(), edges.end(), precedes);
-	edge_order order;
-	order.lengths.reserve(edges.size() + 1);
-	order.edges.reserve(edges.size() + 1);
-	order.lengths.push_back(0);
-	order.edges.push_back({0, 0});
-	order.threshold = 0;
-	for (const edge_record& e : edges) {
-		if (e.length <= threshold) order.threshold = order.lengths.size();
-		order.lengths.push_back(e.length);
-		order.edges.push_back({e.i, e.j});
+	std::vector<uint32_t> keys(m), ids(m), sorted(m);
+	for (size_t e = 0; e < m; ++e) {
+		keys[e] = length_key(lengths[e]);
+		ids[e] = uint32_t(m - 1 - e);
 	}
-	return order;
+	std::vector<size_t> count(1 << 16);
+	for (int shift = 0; shift < 32; shift += 16) {
+		std::fill(count.begin(), count.end(), 0);
+		for (uint32_t e : ids) ++count[(keys[e] >> shift) & 0xffff];
+		if (m && count[(keys[ids[0]] >> shift) & 0xffff] == m) continue;
+		for (size_t d = 0, total = 0; d < count.size(); ++d) {
+			const size_t c = count[d];
+			count[d] = total;
+			total += c;
+		}
+		for (uint32_t e : ids) sorted[count[(keys[e] >> shift) & 0xffff]++] = e;
+		ids.swap(sorted);
+	}
+	std::vector<diameter_t> position(m);
+	order.lengths.resize(m + 1);
+	order.edges.resize(m + 1);
+	order.lengths[0] = 0;
+	order.edges[0] = {0, 0};
+	for (size_t p = 1; p <= m; ++p) {
+		const uint32_t e = ids[p - 1];
+		order.lengths[p] = lengths[e];
+		order.edges[p] = vertices[e];
+		position[e] = diameter_t(p);
+	}
+	order.threshold = diameter_t(m);
+	return position;
+}
+
+// The edges at most the threshold of a lower triangular matrix, in increasing order of their
+// indices.
+void get_edges(const compressed_lower_distance_matrix& dist, const value_t threshold,
+               std::vector<value_t>& lengths, std::vector<std::pair<uint32_t, uint32_t>>& vertices) {
+	for (uint32_t i = 1; i < dist.size(); ++i)
+		for (uint32_t j = 0; j < i; ++j)
+			if (dist(i, j) <= threshold) {
+				lengths.push_back(dist(i, j));
+				vertices.push_back({i, j});
+			}
+}
+
+// The neighbor lists of the positions of the edges, each in increasing order of the neighbors:
+// listing the edges in increasing order of their indices appends to each list first its smaller
+// neighbors and then its larger ones, in increasing order.
+sparse_diameter_matrix get_neighbors(const size_t n,
+                                     const std::vector<std::pair<uint32_t, uint32_t>>& vertices,
+                                     const std::vector<diameter_t>& position) {
+	std::vector<size_t> degree(n, 0);
+	for (const auto& e : vertices) ++degree[e.first], ++degree[e.second];
+	std::vector<std::vector<sparse_diameter_matrix::neighbor_t>> neighbors(n);
+	for (size_t v = 0; v < n; ++v) neighbors[v].reserve(degree[v]);
+	for (size_t e = 0; e < vertices.size(); ++e) {
+		neighbors[vertices[e].first].push_back({vertices[e].second, position[e]});
+		neighbors[vertices[e].second].push_back({vertices[e].first, position[e]});
+	}
+	return sparse_diameter_matrix(std::move(neighbors), 2 * vertices.size());
 }
 
 compressed_lower_diameter_matrix get_positions(const compressed_lower_distance_matrix& dist,
                                                const value_t threshold, edge_order& order) {
-	std::vector<edge_record> edges;
-	for (uint32_t i = 1; i < dist.size(); ++i)
-		for (uint32_t j = 0; j < i; ++j)
-			if (dist(i, j) <= threshold) edges.push_back({dist(i, j), i, j});
-	order = get_edge_order(edges, threshold);
+	std::vector<value_t> lengths;
+	std::vector<std::pair<uint32_t, uint32_t>> vertices;
+	get_edges(dist, threshold, lengths, vertices);
+	const std::vector<diameter_t> position = sort_edges(lengths, vertices, order);
 	std::vector<diameter_t> positions(dist.size() * (dist.size() - 1) / 2,
 	                                  max_value<diameter_t>());
-	for (diameter_t p = 1; p < order.edges.size(); ++p) {
-		const size_t i = order.edges[p].first, j = order.edges[p].second;
-		positions[i * (i - 1) / 2 + j] = p;
+	for (size_t e = 0; e < vertices.size(); ++e) {
+		const size_t i = vertices[e].first, j = vertices[e].second;
+		positions[i * (i - 1) / 2 + j] = position[e];
 	}
 	return compressed_lower_diameter_matrix(std::move(positions));
 }
 
+// For a lower triangular matrix with a threshold, the neighbor lists of the positions of the edges
+// at most the threshold, without a sparse matrix of lengths in between.
+sparse_diameter_matrix get_sparse_positions(const compressed_lower_distance_matrix& dist,
+                                            const value_t threshold, edge_order& order) {
+	std::vector<value_t> lengths;
+	std::vector<std::pair<uint32_t, uint32_t>> vertices;
+	get_edges(dist, threshold, lengths, vertices);
+	const std::vector<diameter_t> position = sort_edges(lengths, vertices, order);
+	return get_neighbors(dist.size(), vertices, position);
+}
+
 sparse_diameter_matrix get_positions(const sparse_distance_matrix& dist, const value_t threshold,
                                      edge_order& order) {
-	std::vector<edge_record> edges;
-	for (uint32_t i = 0; i < dist.size(); ++i)
+	std::vector<value_t> lengths;
+	std::vector<std::pair<uint32_t, uint32_t>> vertices;
+	std::vector<sparse_distance_matrix::neighbor_t> smaller;
+	for (uint32_t i = 0; i < dist.size(); ++i) {
+		smaller.clear();
 		for (const auto& neighbor : dist.neighbors[i])
-			if (neighbor.first < i) edges.push_back({neighbor.second, i, uint32_t(neighbor.first)});
-	order = get_edge_order(edges, threshold);
-	std::vector<std::vector<sparse_diameter_matrix::neighbor_t>> neighbors(dist.size());
-	for (diameter_t p = 1; p < order.edges.size(); ++p) {
-		neighbors[order.edges[p].first].push_back({order.edges[p].second, p});
-		neighbors[order.edges[p].second].push_back({order.edges[p].first, p});
+			if (neighbor.first < i && neighbor.second <= threshold) smaller.push_back(neighbor);
+		std::sort(smaller.begin(), smaller.end());
+		for (const auto& neighbor : smaller) {
+			lengths.push_back(neighbor.second);
+			vertices.push_back({i, uint32_t(neighbor.first)});
+		}
 	}
-	for (auto& list : neighbors) std::sort(list.begin(), list.end());
-	return sparse_diameter_matrix(std::move(neighbors), dist.num_edges);
+	const std::vector<diameter_t> position = sort_edges(lengths, vertices, order);
+	return get_neighbors(dist.size(), vertices, position);
 }
 #endif
 
@@ -2575,8 +2653,17 @@ int main(int argc, char** argv) {
 			          << num_edges << "/" << (dist.size() * (dist.size() - 1)) / 2 << " entries"
 			          << std::endl;
 
+#ifdef EDGE_LEXICOGRAPHIC
+			edge_order order;
+			auto positions = get_sparse_positions(dist, threshold, order);
+			{ compressed_lower_distance_matrix released(std::move(dist)); }
+			ripser<sparse_diameter_matrix>(std::move(positions), dim_max, std::move(order), ratio,
+			                               modulus)
+			    .compute_barcodes();
+#else
 			run_ripser(sparse_distance_matrix(std::move(dist), threshold), dim_max, threshold, ratio,
 			           modulus);
+#endif
 		}
 		exit(0);
 	}
