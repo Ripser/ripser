@@ -93,7 +93,8 @@
 // residual vertices, a child has a child itself if and only if its added vertex is joined by an
 // earlier edge to a larger such vertex, and the child adding the largest one is the minimal child.
 // An edge is a column if it is not in the spanning tree and its lune is empty. The columns are
-// then sorted.
+// then sorted. With at most 2^14 vertices, the columns of all dimensions are found in one
+// depth-first pass over the forest with bitsets (see enumerate_critical_simplices).
 //#define CRITICAL_COLUMNS
 
 // The cofacet generator of the backward program (ripser-forest), for STREAM_COBOUNDARIES with
@@ -959,6 +960,116 @@ public:
 		std::sort(children.begin(), children.end(), std::greater<index_t>());
 	}
 
+	// For at most 2^14 vertices, the columns of all dimensions from 2 on are found in one
+	// depth-first pass over the forest of maximal facets, with bitsets of the neighbors of each
+	// vertex by earlier edges. The edges are taken in the edge order, and the edges before each are
+	// added to the bitsets. A simplex keeps the bitset of its lune; the lune of its child adding u is
+	// that bitset intersected with the bitset of u, and its children add the vertices of the lune
+	// above all its residual vertices. The largest child, adding u0, is the minimal child, the
+	// children joined to u0 have u0 as a child, and in the top dimension only the other children
+	// are tested, each by one intersection with the children above it. The columns found are kept
+	// until their dimension is reduced, when the cleared ones are dropped.
+	std::vector<uint64_t> adjacency;
+	std::vector<std::vector<diameter_index_t>> critical_simplices;
+	size_t words;
+
+	void enumerate_critical_simplices() {
+		words = (n + 63) / 64;
+		adjacency.assign(n * words, 0);
+		critical_simplices.assign(dim_max + 1, {});
+		std::vector<uint64_t> lunes(words * (dim_max + 1));
+		std::vector<index_t> vertices;
+		vertices.reserve(dim_max + 1);
+		for (diameter_t p = 1; p <= order.threshold; ++p) {
+			const index_t a = order.edges[p].first, b = order.edges[p].second;
+			uint64_t* lune = &lunes[words];
+			const uint64_t *row_a = &adjacency[a * words], *row_b = &adjacency[b * words];
+			size_t lo = words, hi = 0;
+			for (size_t w = 0; w < words; ++w)
+				if ((lune[w] = row_a[w] & row_b[w])) {
+					lo = std::min(lo, w);
+					hi = w + 1;
+				}
+			if (lo < hi) {
+				vertices.assign({a, b});
+				visit_children(p, 1, -1, lunes, vertices, lo, hi);
+			}
+			adjacency[a * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+			adjacency[b * words + (a >> 6)] |= uint64_t(1) << (a & 63);
+		}
+	}
+
+	// the children of the simplex of dimension dim with the given vertices, maximal edge at
+	// position p, largest residual vertex max_residual and lune lunes[dim], which is zero outside
+	// the words from lo to hi
+	void visit_children(const diameter_t p, const index_t dim, const index_t max_residual,
+	                    std::vector<uint64_t>& lunes, std::vector<index_t>& vertices,
+	                    const size_t lo, const size_t hi) {
+		const uint64_t* lune = &lunes[dim * words];
+		// the children: the lune above max_residual
+		const size_t mask_word = size_t(max_residual + 1) >> 6, first = std::max(lo, mask_word);
+		const uint64_t mask = ~uint64_t(0) << ((max_residual + 1) & 63);
+		auto children = [&](const size_t w) { return w == mask_word ? lune[w] & mask : lune[w]; };
+		index_t u0 = -1;
+		for (size_t w = hi; w-- > first;)
+			if (const uint64_t x = children(w)) {
+				u0 = 64 * w + 63 - __builtin_clzll(x);
+				break;
+			}
+		if (u0 == -1) return;
+		const index_t child_dim = dim + 1;
+		const uint64_t* row0 = &adjacency[u0 * words];
+		for (size_t w = first; w < hi; ++w) {
+			uint64_t x = children(w);
+			if (w == size_t(u0 >> 6)) x &= ~(uint64_t(1) << (u0 & 63));
+			COUNT_WORK_IN(child_dim, simplices, __builtin_popcountll(x));
+			if (child_dim == dim_max) {
+				// the children joined to u0 have a child
+				COUNT_WORK_IN(child_dim, apparent, __builtin_popcountll(x & row0[w]));
+				x &= ~row0[w];
+			}
+			for (; x; x &= x - 1) {
+				const index_t u = 64 * w + __builtin_ctzll(x);
+				const uint64_t* row = &adjacency[u * words];
+				uint64_t* child_lune = &lunes[child_dim * words];
+				bool has_child = false;
+				size_t child_lo = hi, child_hi = lo;
+				if (child_dim < dim_max) {
+					for (size_t v = lo; v < hi; ++v)
+						if ((child_lune[v] = lune[v] & row[v])) {
+							child_lo = std::min(child_lo, v);
+							child_hi = v + 1;
+						}
+					for (size_t v = u >> 6; v < child_hi && !has_child; ++v)
+						has_child = (child_lune[v] & (v == size_t(u >> 6)
+						                                  ? ~uint64_t(0) << (u & 63) << 1
+						                                  : ~uint64_t(0))) != 0;
+				} else
+					for (size_t v = u >> 6; v < hi && !has_child; ++v)
+						has_child = (lune[v] & row[v] &
+						             (v == size_t(u >> 6) ? ~uint64_t(0) << (u & 63) << 1
+						                                  : ~uint64_t(0))) != 0;
+				vertices.push_back(u);
+				if (has_child) {
+					COUNT_WORK_IN(child_dim, apparent, 1);
+					visit_children(p, child_dim, u, lunes, vertices, child_lo, child_hi);
+				} else
+					critical_simplices[child_dim].push_back({p, simplex_index(vertices)});
+				vertices.pop_back();
+			}
+		}
+		// the minimal child
+		COUNT_WORK_IN(child_dim, simplices, 1);
+		COUNT_WORK_IN(child_dim, apparent, 1);
+	}
+
+	index_t simplex_index(std::vector<index_t> vertices) const {
+		std::sort(vertices.begin(), vertices.end());
+		index_t index = 0;
+		for (size_t l = 0; l < vertices.size(); ++l) index += binomial_coeff(vertices[l], l + 1);
+		return index;
+	}
+
 	// Given the simplices of dimension dim - 1 that have a child (or, for dim = 2, all edges), list
 	// the columns of dimension dim: the children that are neither minimal children nor have a child
 	// themselves, and that are not cleared, sorted in reverse filtration order. The children that
@@ -970,6 +1081,16 @@ public:
 		std::vector<diameter_index_t> next_simplices;
 		std::vector<index_t> facet(dim), cofacet(dim + 1), children;
 
+		if (n <= (1 << 14)) {
+			if (critical_simplices.empty()) enumerate_critical_simplices();
+			for (const diameter_index_t& simplex : critical_simplices[dim])
+				if (pivot_column_index.find(get_entry(diameter_entry_t(
+				        get_diameter(simplex), get_index(simplex), 1))) != pivot_column_index.end())
+					COUNT_WORK_IN(dim, cleared, 1);
+				else
+					columns_to_reduce.push_back(simplex);
+			std::vector<diameter_index_t>().swap(critical_simplices[dim]);
+		} else
 		for (const diameter_index_t& simplex : simplices) {
 			const diameter_t p = get_diameter(simplex);
 			const std::pair<uint32_t, uint32_t>& edge = order.edges[p];
