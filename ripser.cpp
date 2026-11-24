@@ -109,6 +109,27 @@
 #ifndef WALK_STEPS
 #define WALK_STEPS 16
 #endif
+#ifndef FIRST_BATCH
+#define FIRST_BATCH 4
+#endif
+#ifndef MAX_BATCH
+#define MAX_BATCH 64
+#endif
+
+// Engineering of the backward program for FOREST_STREAMS, which it implies: the heads of the
+// streams are kept in a radix heap on the positions of their maximal edges instead of a binary
+// heap; a stream walks at least a batch of entries before it leaves a bound, skipping simplices
+// with a child in place, with batches of FIRST_BATCH entries doubled at each bound up to
+// MAX_BATCH; and the lune of a simplex is found by scanning the rows of its vertices in the matrix
+// of edge positions (from the largest vertex down, so that no sorting is needed) when that is
+// shorter than walking the neighbors of a vertex by earlier edges. (The test for a child scans
+// these rows in blocks that the compiler can vectorize in all builds.)
+//#define FOREST_ENGINEERING
+#ifdef FOREST_ENGINEERING
+#ifndef FOREST_STREAMS
+#define FOREST_STREAMS
+#endif
+#endif
 
 #ifdef FOREST_STREAMS
 #ifndef STREAM_COBOUNDARIES
@@ -1342,7 +1363,24 @@ public:
 			// scan the rows of the k vertices, in which the vertices themselves have the maximal value
 			rows.resize(k);
 			for (index_t i = 0; i < k; ++i) rows[i] = &rank_matrix[vertices[i] * n];
-			for (index_t u = hi; u > lo; --u) {
+			// blocks of 16 vertices, each tested without branches, so that the compiler can use
+			// vector instructions
+			index_t u = lo + 1;
+			for (; u + 16 <= hi + 1; u += 16) {
+				uint32_t joined = 0;
+				if (k == 3) {
+					const diameter_t *r0 = rows[0] + u, *r1 = rows[1] + u, *r2 = rows[2] + u;
+					for (int j = 0; j < 16; ++j) joined |= (r0[j] < p) & (r1[j] < p) & (r2[j] < p);
+				} else {
+					uint8_t all[16];
+					for (int j = 0; j < 16; ++j) all[j] = 1;
+					for (index_t i = 0; i < k; ++i)
+						for (int j = 0; j < 16; ++j) all[j] &= rows[i][u + j] < p;
+					for (int j = 0; j < 16; ++j) joined |= all[j];
+				}
+				if (joined) return true;
+			}
+			for (; u <= hi; ++u) {
 				bool joined = true;
 				for (index_t i = 0; i < k && joined; ++i) joined = rows[i][u] < p;
 				if (joined) return true;
@@ -1425,6 +1463,9 @@ public:
 			bool outside;           // whether the cofacets outside the step have been started
 #ifdef FOREST_STREAMS
 			bool lune_ready;        // whether the lune has been computed
+#ifdef FOREST_ENGINEERING
+			uint16_t batch;         // the entries walked at least before a bound is left
+#endif
 			bool has_floor;         // whether only the cofacets after the floor are generated
 			diameter_entry_t floor;
 #endif
@@ -1446,12 +1487,77 @@ public:
 			}
 		};
 
+#ifdef FOREST_ENGINEERING
+		// A radix heap on the positions of the maximal edges, since within a column no head is
+		// pushed below the last head taken. Bucket i > 0 holds the heads whose position differs
+		// from the base `last` first in bit i - 1, and bucket 0 those at the base, as a binary heap.
+		// Peeking can raise the base above the last head taken; heads pushed below the base go to
+		// the binary heap `low`, which then holds the first head.
+		struct radix_heap {
+			std::vector<head_t> buckets[33], low;
+			diameter_t last = 0;
+			size_t count = 0;
+			static int bucket(const diameter_t k, const diameter_t last) {
+				return k == last ? 0 : 32 - __builtin_clz(uint32_t(k ^ last));
+			}
+			bool empty() const { return count == 0; }
+			void push(const head_t& h) {
+				const diameter_t k = get_diameter(h.entry);
+				++count;
+				if (k < last) {
+					low.push_back(h);
+					std::push_heap(low.begin(), low.end(), head_comp());
+					return;
+				}
+				const int i = bucket(k, last);
+				buckets[i].push_back(h);
+				if (!i) std::push_heap(buckets[0].begin(), buckets[0].end(), head_comp());
+			}
+			const head_t& top() {
+				if (!low.empty()) return low.front();
+				if (buckets[0].empty()) {
+					int i = 1;
+					while (buckets[i].empty()) ++i;
+					diameter_t m = get_diameter(buckets[i][0].entry);
+					for (const head_t& h : buckets[i]) m = std::min(m, get_diameter(h.entry));
+					last = m;
+					for (const head_t& h : buckets[i]) buckets[bucket(get_diameter(h.entry), last)].push_back(h);
+					buckets[i].clear();
+					std::make_heap(buckets[0].begin(), buckets[0].end(), head_comp());
+				}
+				return buckets[0].front();
+			}
+			void pop() {
+				--count;
+				if (!low.empty()) {
+					std::pop_heap(low.begin(), low.end(), head_comp());
+					low.pop_back();
+					return;
+				}
+				top();
+				std::pop_heap(buckets[0].begin(), buckets[0].end(), head_comp());
+				buckets[0].pop_back();
+			}
+			void clear() {
+				for (auto& b : buckets) b.clear();
+				low.clear();
+				last = 0;
+				count = 0;
+			}
+		};
+#endif
+
 		const ripser& parent;
 		std::vector<stream_t> streams;
 		std::vector<index_t> vertex_arena;
 		std::vector<size_t> position_arena;
 		std::vector<index_t> cofacet_vertices;
+		std::vector<const diameter_t*> rows;
+#ifdef FOREST_ENGINEERING
+		radix_heap heap;
+#else
 		std::priority_queue<head_t, std::vector<head_t>, head_comp> heap;
+#endif
 #ifdef FOREST_STREAMS
 		bool has_floor = false;
 		diameter_entry_t floor;
@@ -1466,7 +1572,11 @@ public:
 			streams.clear();
 			vertex_arena.clear();
 			position_arena.clear();
+#ifdef FOREST_ENGINEERING
+			heap.clear();
+#else
 			heap = decltype(heap)();
+#endif
 #ifdef FOREST_STREAMS
 			has_floor = false;
 #endif
@@ -1543,9 +1653,15 @@ public:
 				for (index_t i = 0; i < k; ++i)
 					position_arena.push_back(parent.ranked_bound(v[i], get_diameter(floor) - 1));
 				st.lune_ready = st.outside = true;
+#ifdef FOREST_ENGINEERING
+				st.batch = FIRST_BATCH;
+#endif
 			} else {
 				for (index_t i = 0; i < k; ++i) position_arena.push_back(parent.ranked_bound(v[i], p));
 				st.lune_ready = false;
+#ifdef FOREST_ENGINEERING
+				st.batch = FIRST_BATCH;
+#endif
 			}
 			streams.push_back(st);
 			return streams.size() - 1;
@@ -1570,6 +1686,21 @@ public:
 				}
 			}
 			st.lune = vertex_arena.size();
+#ifdef FOREST_ENGINEERING
+			if (!parent.rank_matrix.empty() && size_t(parent.n) < 4 * shortest_length) {
+				// the rows of the vertices, in which the vertices themselves have the maximal value
+				rows.resize(k);
+				for (index_t i = 0; i < k; ++i) rows[i] = &parent.rank_matrix[v[i] * parent.n];
+				for (index_t u = parent.n; u-- > 0;) {
+					bool joined = true;
+					for (index_t i = 0; i < k && joined; ++i) joined = rows[i][u] < p;
+					if (joined) vertex_arena.push_back(u);
+				}
+				st.lune_end = vertex_arena.size();
+				st.lune_next = st.lune;
+				return;
+			}
+#endif
 			for (size_t j = shortest_end - shortest_length; j < shortest_end; ++j) {
 				const uint64_t entry = parent.ranked_neighbors[j];
 				if ((entry >> 32) >= p) break;
@@ -1630,8 +1761,18 @@ public:
 			const index_t k = st.k;
 			const index_t* v = &vertex_arena[st.vertices];
 			const diameter_t p = get_diameter(st.simplex);
+#ifdef FOREST_ENGINEERING
+			// the entries walked before a bound may be left, doubled at each bound up to MAX_BATCH
+			const size_t batch = st.batch;
+			auto leave_bound = [&]() { st.batch = std::min(2 * st.batch, MAX_BATCH); };
+#elif defined(FOREST_STREAMS)
+			const size_t batch = 0;
+			auto leave_bound = []() {};
+#endif
+			size_t walked = 0;
 			while (st.lune_next < st.lune_end) {
 				const index_t u = vertex_arena[st.lune_next++];
+				++walked;
 #ifdef SKIP_SIMPLICES_WITH_CHILD
 				// The cofacet adding u has a child if and only if a larger vertex of the lune
 				// above all residual vertices is joined to u by an earlier edge.
@@ -1641,18 +1782,23 @@ public:
 					if (w <= st.max_residual) break;
 					bound = parent.rank(u, w) < p;
 				}
+#ifdef FOREST_STREAMS
+				if (bound && (before_top(p) || walked < batch)) continue;
+#else
 				if (bound && before_top(p)) continue;
+#endif
 #endif
 				result = parent.make_cofacet(st.simplex, v, k, u, p);
 #ifdef FOREST_STREAMS
 				if (st.has_floor && !after_floor(st, result)) continue;
+				if (bound) leave_bound();
 #endif
 				return true;
 			}
 			size_t* position = &position_arena[st.positions];
 #ifdef FOREST_STREAMS
 			// Walk the lists together, by increasing position.
-			for (size_t steps = 0;; ++steps) {
+			for (size_t steps = walked;; ++steps) {
 				index_t best = -1;
 				uint64_t best_entry = std::numeric_limits<uint64_t>::max();
 				for (index_t i = 0; i < k; ++i)
@@ -1663,9 +1809,10 @@ public:
 					}
 				if (best == -1) return false;
 				const diameter_t q = best_entry >> 32;
-				if (steps >= WALK_STEPS && !before_top(q)) {
+				if (steps >= std::max(batch, size_t(WALK_STEPS)) && !before_top(q)) {
 					result = diameter_entry_t(q, 0, 0);
 					bound = true;
+					leave_bound();
 					return true;
 				}
 				++position[best];
@@ -1680,12 +1827,13 @@ public:
 				for (index_t i = 0, j = 2; i < k; ++i)
 					if (i != best) cofacet_vertices[j++] = v[i];
 				bound = parent.has_child(cofacet_vertices.data(), k + 1, q);
-				if (bound && before_top(q)) continue;
+				if (bound && (before_top(q) || steps < batch)) continue;
 				result = parent.make_cofacet(st.simplex, v, k, w, q);
 				if (st.has_floor && !after_floor(st, result)) {
 					bound = false;
 					continue;
 				}
+				if (bound) leave_bound();
 				return true;
 			}
 #endif
@@ -1734,7 +1882,7 @@ public:
 		// whether a bound at the position q would come first in the heap, since bounds come first
 		// among heads with the same maximal edge, and would thus be dropped at once: the stream then
 		// goes on without pushing it
-		bool before_top(const diameter_t q) const {
+		bool before_top(const diameter_t q) {
 			return !heap.empty() && q <= get_diameter(heap.top().entry);
 		}
 #endif
@@ -2459,8 +2607,18 @@ compressed_lower_distance_matrix read_dipha(std::istream& input_stream) {
 }
 
 compressed_lower_distance_matrix read_binary(std::istream& input_stream) {
-	std::vector<char> bytes((std::istreambuf_iterator<char>(input_stream)),
-	                        std::istreambuf_iterator<char>());
+	std::vector<char> bytes;
+	input_stream.seekg(0, std::ios::end);
+	const std::streampos size = input_stream.tellg();
+	if (size > 0) {
+		// a seekable stream: read it in one call
+		bytes.resize(size_t(size));
+		input_stream.seekg(0, std::ios::beg);
+		input_stream.read(bytes.data(), size);
+	} else {
+		input_stream.clear();
+		bytes.assign(std::istreambuf_iterator<char>(input_stream), std::istreambuf_iterator<char>());
+	}
 	std::vector<value_t> distances(bytes.size() / sizeof(value_t));
 	std::memcpy(distances.data(), bytes.data(), distances.size() * sizeof(value_t));
 	if (is_big_endian)
