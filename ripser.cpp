@@ -76,9 +76,10 @@
 // With STREAM_COBOUNDARIES, omit from the coboundaries the simplices that have a child, that is, a
 // cofacet with the same maximal edge whose maximal facet is the simplex; these are the facets of
 // the apparent pairs. They are never pivots, and omitting them changes neither the pivots nor the
-// additions. A stream passes on such a cofacet as a bound, which keeps the place of the stream in the
-// heap and is dropped when it reaches the top, so that the stream is advanced past the simplices
-// with a child only as far as the reduction requires.
+// additions. A stream skips such a cofacet at once if its maximal edge comes before that of the top
+// of the heap, and otherwise passes it on as a bound, which keeps the place of the stream in the
+// heap and is dropped when it reaches the top; so the stream is advanced past the simplices with a
+// child only as far as the reduction requires, and they cost no heap operations where avoidable.
 //#define SKIP_SIMPLICES_WITH_CHILD
 
 // With STREAM_COBOUNDARIES, check the stream of each column against the sorted enumeration of its
@@ -160,7 +161,7 @@ typedef value_t diameter_t;
 // work per dimension of the columns, printed to stderr
 struct work_count {
 	size_t simplices = 0, apparent = 0, cleared = 0, columns = 0, sorted = 0, emergent = 0,
-	       additions = 0, apparent_additions = 0, pushes = 0;
+	       additions = 0, apparent_additions = 0, pushes = 0, bounds = 0;
 };
 #define COUNT_WORK_IN(dimension, counter, amount) (work[dimension].counter += (amount))
 #else
@@ -535,8 +536,9 @@ template <typename DistanceMatrix> class ripser {
 	// the neighbors of each vertex in the edge order, as entries (position << 32 | neighbor)
 	std::vector<uint64_t> ranked_neighbors;
 	std::vector<size_t> ranked_offset;
-	// for a sparse matrix with at most 2^12 vertices, the positions of all edges, for lookups in
-	// constant time (the maximal value for pairs that are not edges)
+	// with at most 2^12 vertices, the positions of all edges in a square matrix, for lookups in
+	// constant time and scans of contiguous rows (the maximal value for pairs that are not edges,
+	// and on the diagonal)
 	std::vector<diameter_t> rank_matrix;
 #ifdef LUNE_MAX
 	// per edge position, the largest vertex of the lune of the edge, -1 if it is empty, and -2 if it
@@ -1107,7 +1109,7 @@ public:
 			ranked_neighbors[next[u]++] = uint64_t(p) << 32 | v;
 			ranked_neighbors[next[v]++] = uint64_t(p) << 32 | u;
 		}
-		if (!std::is_same<DistanceMatrix, compressed_lower_diameter_matrix>::value && n <= (1 << 12)) {
+		if (n <= (1 << 12)) {
 			rank_matrix.assign(n * n, max_value<diameter_t>());
 			for (diameter_t p = 1; p <= order.threshold; ++p) {
 				const index_t u = order.edges[p].first, v = order.edges[p].second;
@@ -1183,8 +1185,20 @@ public:
 	// edges preceding the edge at position p: a scan of the range of vertices for a dense matrix,
 	// or of the neighbors by earlier edges of the vertex with the fewest of them, whichever is
 	// shorter
+	mutable std::vector<const diameter_t*> rows;
 	bool has_extension_between(const index_t* vertices, const index_t k, const diameter_t p,
 	                           const index_t lo, const index_t hi) const {
+		if (!rank_matrix.empty()) {
+			// scan the rows of the k vertices, in which the vertices themselves have the maximal value
+			rows.resize(k);
+			for (index_t i = 0; i < k; ++i) rows[i] = &rank_matrix[vertices[i] * n];
+			for (index_t u = hi; u > lo; --u) {
+				bool joined = true;
+				for (index_t i = 0; i < k && joined; ++i) joined = rows[i][u] < p;
+				if (joined) return true;
+			}
+			return false;
+		}
 		index_t shortest = 0;
 		size_t end = 0, length = std::numeric_limits<size_t>::max();
 		for (index_t i = 0; i < k; ++i) {
@@ -1281,7 +1295,7 @@ public:
 		std::priority_queue<head_t, std::vector<head_t>, head_comp> heap;
 
 	public:
-		size_t heads = 0;
+		size_t heads = 0, bounds = 0;
 
 		coboundary_streams(const ripser& _parent) : parent(_parent) {}
 
@@ -1313,6 +1327,9 @@ public:
 		void push_head(const diameter_entry_t e, const index_t s, const bool bound = false) {
 			heap.push({e, s, bound});
 			if (!bound) ++heads;
+#ifdef COUNT_WORK
+			else ++bounds;
+#endif
 		}
 		void pop() {
 			const index_t s = heap.top().stream;
@@ -1388,13 +1405,13 @@ public:
 #ifdef SKIP_SIMPLICES_WITH_CHILD
 				// The cofacet adding u has a child if and only if a larger vertex of the lune
 				// above all residual vertices is joined to u by an earlier edge.
-				bool child = false;
-				for (size_t j = st.lune; j + 1 < st.lune_next && !child; ++j) {
+				bound = false;
+				for (size_t j = st.lune; j + 1 < st.lune_next && !bound; ++j) {
 					const index_t w = vertex_arena[j];
 					if (w <= st.max_residual) break;
-					child = parent.rank(u, w) < p;
+					bound = parent.rank(u, w) < p;
 				}
-				bound = child;
+				if (bound && before_top(p)) continue;
 #endif
 				result = parent.make_cofacet(st.simplex, v, k, u, p);
 				return true;
@@ -1425,6 +1442,7 @@ public:
 				for (index_t i = 0, j = 2; i < k; ++i)
 					if (i != best) cofacet_vertices[j++] = v[i];
 				bound = parent.has_child(cofacet_vertices.data(), k + 1, q);
+				if (bound && before_top(q)) continue;
 #endif
 				result = parent.make_cofacet(st.simplex, v, k, w, q);
 				return true;
@@ -1432,6 +1450,15 @@ public:
 		}
 
 	private:
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+		// whether a cofacet with the maximal edge at position q comes before the top of the heap
+		// (for equal positions, this is left open), so that a bound for it would be dropped at
+		// once: the stream then goes on without pushing it
+		bool before_top(const diameter_t q) const {
+			return !heap.empty() && q < get_diameter(heap.top().entry);
+		}
+#endif
+
 		// Advance the position in the ranked neighbors of the vertex v[i] to the next neighbor w
 		// joined to all other vertices by earlier edges, so that {v[i], w} is the maximal edge of
 		// the cofacet adding w.
@@ -1700,6 +1727,7 @@ public:
 		}
 #ifdef STREAM_COBOUNDARIES
 		COUNT_WORK_IN(dim, pushes, working_coboundary.heads);
+		COUNT_WORK_IN(dim, bounds, working_coboundary.bounds);
 #endif
 #ifdef INDICATE_PROGRESS
 		std::cerr << clear_line << std::flush;
@@ -1745,7 +1773,7 @@ public:
 			          << " emergent " << work[dim].emergent << " additions "
 			          << work[dim].additions << " apparent_additions "
 			          << work[dim].apparent_additions << " pushes " << work[dim].pushes
-			          << std::endl;
+			          << " bounds " << work[dim].bounds << std::endl;
 #endif
 	}
 };
