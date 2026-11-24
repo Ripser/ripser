@@ -96,6 +96,28 @@
 // then sorted.
 //#define CRITICAL_COLUMNS
 
+// The cofacet generator of the backward program (ripser-forest), for STREAM_COBOUNDARIES with
+// SKIP_SIMPLICES_WITH_CHILD, which it implies. A coboundary added to the working column during the
+// reduction starts after its pivot: the entries up to the pivot of the added column cancel, and the
+// pivot itself cancels with that of the working column, which is therefore not pushed back. The
+// cofacets in the step are found only when the stream gets there. The lists of the neighbors of
+// the vertices are walked together, by increasing position, so that each is walked only as far as
+// needed, and a stream that has walked WALK_STEPS entries without finding its next cofacet leaves
+// a bound in the heap, which is refined when it reaches the top.
+//#define FOREST_STREAMS
+#ifndef WALK_STEPS
+#define WALK_STEPS 16
+#endif
+
+#ifdef FOREST_STREAMS
+#ifndef STREAM_COBOUNDARIES
+#define STREAM_COBOUNDARIES
+#endif
+#ifndef SKIP_SIMPLICES_WITH_CHILD
+#define SKIP_SIMPLICES_WITH_CHILD
+#endif
+#endif
+
 #ifdef CRITICAL_COLUMNS
 #define RANKED_NEIGHBORS
 #define LUNE_MAX
@@ -1273,9 +1295,15 @@ public:
 			size_t positions;       // per vertex, the next position in its ranked neighbors
 			index_t max_residual;   // the largest vertex outside the maximal edge, or -1
 			bool outside;           // whether the cofacets outside the step have been started
+#ifdef FOREST_STREAMS
+			bool lune_ready;        // whether the lune has been computed
+			bool has_floor;         // whether only the cofacets after the floor are generated
+			diameter_entry_t floor;
+#endif
 		};
-		// A head that is a bound is a cofacet with a child: it is not part of the coboundary, but
-		// the next cofacet of its stream comes after it.
+		// A head that is a bound is not part of the coboundary (a cofacet with a child, or with
+		// FOREST_STREAMS the position reached by an unfinished walk), but the next cofacet of its
+		// stream comes after it. Bounds come first among heads with the same maximal edge.
 		struct head_t {
 			diameter_entry_t entry;
 			index_t stream;
@@ -1283,7 +1311,10 @@ public:
 		};
 		struct head_comp {
 			bool operator()(const head_t& a, const head_t& b) const {
-				return greater_diameter_or_smaller_index(a.entry, b.entry);
+				if (get_diameter(a.entry) != get_diameter(b.entry))
+					return get_diameter(a.entry) > get_diameter(b.entry);
+				if (a.bound != b.bound) return b.bound;
+				return get_index(a.entry) < get_index(b.entry);
 			}
 		};
 
@@ -1293,6 +1324,10 @@ public:
 		std::vector<size_t> position_arena;
 		std::vector<index_t> cofacet_vertices;
 		std::priority_queue<head_t, std::vector<head_t>, head_comp> heap;
+#ifdef FOREST_STREAMS
+		bool has_floor = false;
+		diameter_entry_t floor;
+#endif
 
 	public:
 		size_t heads = 0, bounds = 0;
@@ -1304,7 +1339,18 @@ public:
 			vertex_arena.clear();
 			position_arena.clear();
 			heap = decltype(heap)();
+#ifdef FOREST_STREAMS
+			has_floor = false;
+#endif
 		}
+
+#ifdef FOREST_STREAMS
+		// Streams added from now on generate only the cofacets after the given pivot.
+		void set_floor(const diameter_entry_t pivot) {
+			has_floor = true;
+			floor = pivot;
+		}
+#endif
 
 #ifdef SKIP_SIMPLICES_WITH_CHILD
 		// Advance the streams whose heads at the top are bounds.
@@ -1358,6 +1404,58 @@ public:
 					st.max_residual = v[i];
 					break;
 				}
+#ifdef FOREST_STREAMS
+			st.has_floor = has_floor;
+			st.floor = floor;
+			st.positions = position_arena.size();
+			st.outside = false;
+			st.lune = st.lune_next = st.lune_end = vertex_arena.size();
+			if (has_floor && get_diameter(floor) > p) {
+				// the floor is outside the step: start the lists at its position
+				for (index_t i = 0; i < k; ++i)
+					position_arena.push_back(parent.ranked_bound(v[i], get_diameter(floor) - 1));
+				st.lune_ready = st.outside = true;
+			} else {
+				for (index_t i = 0; i < k; ++i) position_arena.push_back(parent.ranked_bound(v[i], p));
+				st.lune_ready = false;
+			}
+			streams.push_back(st);
+			return streams.size() - 1;
+		}
+
+		// the lune of the simplex of the stream, in decreasing order
+		void compute_lune(stream_t& st) {
+			st.lune_ready = true;
+			const index_t k = st.k;
+			const diameter_t p = get_diameter(st.simplex);
+			cofacet_vertices.assign(vertex_arena.begin() + st.vertices,
+			                        vertex_arena.begin() + st.vertices + k);
+			const index_t* v = cofacet_vertices.data();
+			index_t shortest = 0;
+			size_t shortest_length = std::numeric_limits<size_t>::max(), shortest_end = 0;
+			for (index_t i = 0; i < k; ++i) {
+				const size_t bound = parent.ranked_bound(v[i], p);
+				if (bound - parent.ranked_offset[v[i]] < shortest_length) {
+					shortest_length = bound - parent.ranked_offset[v[i]];
+					shortest_end = bound;
+					shortest = i;
+				}
+			}
+			st.lune = vertex_arena.size();
+			for (size_t j = shortest_end - shortest_length; j < shortest_end; ++j) {
+				const uint64_t entry = parent.ranked_neighbors[j];
+				if ((entry >> 32) >= p) break;
+				const index_t u = entry & 0xffffffff;
+				bool joined = true;
+				for (index_t i = 0; i < k && joined; ++i)
+					joined = (i == shortest) || (v[i] != u && parent.rank(u, v[i]) < p);
+				if (joined) vertex_arena.push_back(u);
+			}
+			st.lune_end = vertex_arena.size();
+			std::sort(vertex_arena.begin() + st.lune, vertex_arena.end(), std::greater<index_t>());
+			st.lune_next = st.lune;
+		}
+#else
 			// the positions after p, and the vertex with the fewest earlier neighbors
 			st.positions = position_arena.size();
 			index_t shortest = 0;
@@ -1391,11 +1489,15 @@ public:
 			streams.push_back(st);
 			return streams.size() - 1;
 		}
+#endif
 
 		// the next cofacet of the stream, if any; with SKIP_SIMPLICES_WITH_CHILD, a cofacet with a
 		// child is returned as a bound
 		bool next(const index_t s, diameter_entry_t& result, bool& bound) {
 			bound = false;
+#ifdef FOREST_STREAMS
+			if (!streams[s].lune_ready) compute_lune(streams[s]);
+#endif
 			stream_t& st = streams[s];
 			const index_t k = st.k;
 			const index_t* v = &vertex_arena[st.vertices];
@@ -1414,9 +1516,51 @@ public:
 				if (bound && before_top(p)) continue;
 #endif
 				result = parent.make_cofacet(st.simplex, v, k, u, p);
+#ifdef FOREST_STREAMS
+				if (st.has_floor && !after_floor(st, result)) continue;
+#endif
 				return true;
 			}
 			size_t* position = &position_arena[st.positions];
+#ifdef FOREST_STREAMS
+			// Walk the lists together, by increasing position.
+			for (size_t steps = 0;; ++steps) {
+				index_t best = -1;
+				uint64_t best_entry = std::numeric_limits<uint64_t>::max();
+				for (index_t i = 0; i < k; ++i)
+					if (position[i] < parent.ranked_offset[v[i] + 1] &&
+					    parent.ranked_neighbors[position[i]] < best_entry) {
+						best_entry = parent.ranked_neighbors[position[i]];
+						best = i;
+					}
+				if (best == -1) return false;
+				const diameter_t q = best_entry >> 32;
+				if (steps >= WALK_STEPS && !before_top(q)) {
+					result = diameter_entry_t(q, 0, 0);
+					bound = true;
+					return true;
+				}
+				++position[best];
+				const index_t w = best_entry & 0xffffffff;
+				bool joined = true;
+				for (index_t j = 0; j < k && joined; ++j)
+					joined = (j == best) || parent.rank(w, v[j]) < q;
+				if (!joined) continue;
+				cofacet_vertices.resize(k + 1);
+				cofacet_vertices[0] = v[best];
+				cofacet_vertices[1] = w;
+				for (index_t i = 0, j = 2; i < k; ++i)
+					if (i != best) cofacet_vertices[j++] = v[i];
+				bound = parent.has_child(cofacet_vertices.data(), k + 1, q);
+				if (bound && before_top(q)) continue;
+				result = parent.make_cofacet(st.simplex, v, k, w, q);
+				if (st.has_floor && !after_floor(st, result)) {
+					bound = false;
+					continue;
+				}
+				return true;
+			}
+#endif
 			if (!st.outside) {
 				st.outside = true;
 				for (index_t i = 0; i < k; ++i) advance(v, k, i, position[i]);
@@ -1450,12 +1594,20 @@ public:
 		}
 
 	private:
+#ifdef FOREST_STREAMS
+		// whether the cofacet comes after the floor of the stream in filtration order
+		static bool after_floor(const stream_t& st, const diameter_entry_t e) {
+			return get_diameter(e) > get_diameter(st.floor) ||
+			       (get_diameter(e) == get_diameter(st.floor) &&
+			        get_index(e) < get_index(st.floor));
+		}
+#endif
 #ifdef SKIP_SIMPLICES_WITH_CHILD
-		// whether a cofacet with the maximal edge at position q comes before the top of the heap
-		// (for equal positions, this is left open), so that a bound for it would be dropped at
-		// once: the stream then goes on without pushing it
+		// whether a bound at the position q would come first in the heap, since bounds come first
+		// among heads with the same maximal edge, and would thus be dropped at once: the stream then
+		// goes on without pushing it
 		bool before_top(const diameter_t q) const {
-			return !heap.empty() && q < get_diameter(heap.top().entry);
+			return !heap.empty() && q <= get_diameter(heap.top().entry);
 		}
 #endif
 
@@ -1500,6 +1652,11 @@ public:
 		return -1;
 #endif
 	}
+
+#ifdef FOREST_STREAMS
+	// The pivot is not pushed back: the coboundaries added next start after it.
+	diameter_entry_t get_pivot(coboundary_streams& column) { return pop_pivot(column); }
+#endif
 
 	template <typename Column> diameter_entry_t get_pivot(Column& column) {
 		diameter_entry_t result = pop_pivot(column);
@@ -1546,12 +1703,25 @@ public:
 			std::vector<diameter_entry_t> streamed, enumerated;
 			diameter_entry_t c;
 			bool bound;
-			while (check.next(t, c, bound)) streamed.push_back(c);
+			while (check.next(t, c, bound))
+				if (!bound) streamed.push_back(c);
 			simplex_coboundary_enumerator cofacets(*this);
 			cofacets.set_simplex(simplex, dim);
+			std::vector<index_t> cv(dim + 2), ordered(dim + 2);
 			while (cofacets.has_next()) {
 				c = cofacets.next();
-				if (get_diameter(c) <= threshold) enumerated.push_back(c);
+				if (get_diameter(c) > threshold) continue;
+#ifdef SKIP_SIMPLICES_WITH_CHILD
+				get_simplex_vertices(get_index(c), dim + 1, n, cv.begin());
+				const index_t a = order.edges[get_diameter(c)].first,
+				              b = order.edges[get_diameter(c)].second;
+				ordered[0] = a;
+				ordered[1] = b;
+				for (index_t i = 0, j = 2; i < dim + 2; ++i)
+					if (cv[i] != a && cv[i] != b) ordered[j++] = cv[i];
+				if (has_child(ordered.data(), dim + 2, get_diameter(c))) continue;
+#endif
+				enumerated.push_back(c);
 			}
 			std::sort(enumerated.begin(), enumerated.end(), [](const diameter_entry_t& x, const diameter_entry_t& y) { return greater_diameter_or_smaller_index(y, x); });
 			bool ok = streamed.size() == enumerated.size();
@@ -1682,6 +1852,9 @@ public:
 						                  multiplicative_inverse[get_coefficient(other_pivot)] %
 						                  modulus;
 
+#ifdef FOREST_STREAMS
+						working_coboundary.set_floor(pivot);
+#endif
 						add_coboundary(reduction_matrix, columns_to_reduce, index_column_to_add,
 						               factor, dim, working_reduction_column, working_coboundary);
 						COUNT_WORK_IN(dim, additions, 1);
@@ -1690,6 +1863,9 @@ public:
 					} else if (get_index(e = get_zero_apparent_facet(pivot, dim + 1)) != -1) {
 						set_coefficient(e, modulus - get_coefficient(e));
 
+#ifdef FOREST_STREAMS
+						working_coboundary.set_floor(pivot);
+#endif
 						add_simplex_coboundary(e, dim, working_reduction_column, working_coboundary);
 						COUNT_WORK_IN(dim, apparent_additions, 1);
 
